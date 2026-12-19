@@ -33,20 +33,56 @@ jobs:
       - name: Offline static checks
         run: bash apps/server/scripts/k-static-check.sh
 
-      # Best-effort public read attempt using ONLY the built-in github.token
-      # (actions:read, contents:read), scoped to this download step. It is not
-      # proven that this repository-scoped token can read kyndexx/concord-k;
-      # if gh api is denied or the temporary artifact expired (14-day
-      # retention), no PAT/new credential is added. Recover offline with the
-      # same-SHA256 tar.gz:
-      #   CONCORD_K_ARCHIVE=/path/concord-k-linux-amd64.tar.gz \
-      #     node apps/server/scripts/k-stage-concord.mjs \
-      #       --lock apps/server/concord-k.lock --out .cache/concord-k
+      # Long-term source: pinned public GitHub Release asset, unauthenticated,
+      # verified against the pinned SHA256/commit and concord-k.lock. Only a
+      # true unpublished Release (HTTP 404 at the fixed URL, script exit 44)
+      # may fall back to the locked Actions artifact best-effort read using
+      # ONLY the built-in github.token (actions:read, contents:read) scoped to
+      # this download step. HTTP 200 with bad SHA256/content or any other
+      # error exits non-zero and hard-fails the job (no soft-fail flag).
+      # No PAT/new credential.
+      # Recover offline with the same-SHA256 tar.gz:
+      #   node apps/server/scripts/k-release-source.mjs \
+      #     --archive /path/concord-k-linux-amd64.tar.gz --out .cache/concord-k
       # Docker build verifies the archive digest again against concord-k.lock.
-      - name: Stage locked concord-k linux/amd64 archive
+      - name: Stage kernel from pinned public Release
+        id: kernel-release
+        run: |
+          set +e
+          node apps/server/scripts/k-release-source.mjs --fetch --out .cache/concord-k
+          rc=$?
+          set -e
+          if [ "$rc" -eq 0 ]; then
+            echo "published=true" >> "$GITHUB_OUTPUT"
+          elif [ "$rc" -eq 44 ]; then
+            echo "published=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "Release fetch/verification failed with exit $rc; refusing fallback" >&2
+            exit "$rc"
+          fi
+
+      - name: Fallback to locked Actions artifact (Release unpublished HTTP 404 only)
+        if: steps.kernel-release.outputs.published == 'false'
         env:
           GH_TOKEN: ${{ github.token }}
-        run: node apps/server/scripts/k-stage-concord.mjs --lock apps/server/concord-k.lock --out .cache/concord-k
+        run: |
+          set -euo pipefail
+          node apps/server/scripts/k-stage-concord.mjs --lock apps/server/concord-k.lock --out .cache/concord-k
+
+      - name: Offline reverify staged kernel against Release pin
+        run: |
+          set -euo pipefail
+          node apps/server/scripts/k-release-source.mjs --archive .cache/concord-k/concord-k-linux-amd64.tar.gz
+
+      - name: Offline release tooling self-test (synthetic docker/git, no push)
+        run: |
+          set -euo pipefail
+          node apps/server/scripts/k-release-check.mjs --archive .cache/concord-k/concord-k-linux-amd64.tar.gz
+
+      - name: GHCR release tooling dry-run (no login or push)
+        run: |
+          set -euo pipefail
+          node apps/server/scripts/k-ghcr-release.mjs --promote-stable --digest sha256:0000000000000000000000000000000000000000000000000000000000000000 --dry-run
 
       - name: Build Linux verification image
         run: |

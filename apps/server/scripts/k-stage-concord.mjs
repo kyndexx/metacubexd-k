@@ -51,8 +51,14 @@ const MAX_TAR_BYTES = 1024 * 1024 * 1024
 const SCRIPT_DIR = dirname(fileURLToPath(import.meta.url))
 const DEFAULT_LOCK = resolve(SCRIPT_DIR, '..', 'concord-k.lock')
 
-function fail(message) {
-  console.error(`[k-concord] ${message}`)
+let logPrefix = '[k-concord]'
+
+export function setLogPrefix(prefix) {
+  logPrefix = prefix
+}
+
+export function fail(message) {
+  console.error(`${logPrefix} ${message}`)
   process.exit(1)
 }
 
@@ -97,11 +103,11 @@ function parseArgs(argv) {
   return args
 }
 
-function sha256(buffer) {
+export function sha256(buffer) {
   return createHash('sha256').update(buffer).digest('hex')
 }
 
-function loadLock(lockPath) {
+export function loadLock(lockPath) {
   let raw
   try {
     raw = readFileSync(lockPath, 'utf8')
@@ -151,7 +157,7 @@ function loadLock(lockPath) {
   return lock
 }
 
-function verifyArchiveDigest(buffer, lock) {
+export function verifyArchiveDigest(buffer, lock) {
   if (buffer.length === 0) fail('concord-k archive is empty')
   if (buffer.length > MAX_ARCHIVE_BYTES) {
     fail(`concord-k archive exceeds ${MAX_ARCHIVE_BYTES} bytes`)
@@ -337,7 +343,7 @@ function verifyTarChecksum(header) {
   if (sum !== stored) fail('tar header checksum mismatch')
 }
 
-function extractTarGz(archive) {
+export function extractTarGz(archive) {
   let tar
   try {
     tar = gunzipSync(archive, { maxOutputLength: MAX_TAR_BYTES })
@@ -444,7 +450,7 @@ function assertLinuxAmd64Elf(name, buffer) {
   }
 }
 
-function verifyContents(files, lock) {
+export function verifyContents(files, lock) {
   const concord = files.get('concord')
   const tsnet = files.get('libconcord_tsnet.so')
   assertLinuxAmd64Elf('concord', concord)
@@ -572,4 +578,12 @@ function main() {
   )
 }
 
-main()
+const invokedPath = resolve(process.argv[1] ?? '')
+const selfPath = resolve(fileURLToPath(import.meta.url))
+if (
+  invokedPath === selfPath ||
+  (process.platform === 'win32' &&
+    invokedPath.toLowerCase() === selfPath.toLowerCase())
+) {
+  main()
+}

@@ -10,6 +10,14 @@ bash -n apps/server/scripts/k-container-test.sh
 bash -n apps/server/scripts/k-static-check.sh
 node --check apps/server/scripts/k-stage-concord.mjs
 node --check apps/server/scripts/k-container-check.mjs
+node --check apps/server/scripts/k-release-source.mjs
+node --check apps/server/scripts/k-ghcr-release.mjs
+node --check apps/server/scripts/k-release-check.mjs
+node --check apps/server/scripts/k-release-check-shim.mjs
+
+# Read-only dry-run: validates the pinned Release URL/commit/SHA256 against
+# concord-k.lock without network access or writes.
+node apps/server/scripts/k-release-source.mjs >/dev/null
 
 node - <<'NODE'
 const fs = require('node:fs')
@@ -47,6 +55,13 @@ if grep -Eq 'MIHOMO_BIN|GITHUB_TOKEN' apps/server/Dockerfile; then
   echo "Dockerfile must not use mihomo overrides or repository tokens" >&2
   exit 1
 fi
+
+if grep -q 'continue-on-error' .github/workflows/k-server.yml; then
+  echo "k-server.yml must not use continue-on-error (would mask Release verification failures)" >&2
+  exit 1
+fi
+grep -q "steps.kernel-release.outputs.published == 'false'" .github/workflows/k-server.yml
+grep -q 'elif \[ "$rc" -eq 44 \]' .github/workflows/k-server.yml
 
 if command -v actionlint >/dev/null 2>&1; then
   actionlint .github/workflows/k-server.yml
