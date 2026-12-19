@@ -1,0 +1,10 @@
+{
+  "schema": 1,
+  "repository": "kyndexx/concord-k",
+  "commit": "5f764b69701cf2b52576069a195bd39a7574084f",
+  "target": "x86_64-unknown-linux-gnu",
+  "artifact_name": "concord-k-linux-amd64",
+  "artifact_id": 17300416683,
+  "archive": "concord-k-linux-amd64.tar.gz",
+  "sha256": "95b9a65952d95517c38540d617cfc9eae0ea9205aacd3ccc0c5599b72b3ef107"
+}

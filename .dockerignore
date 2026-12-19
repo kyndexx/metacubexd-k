@@ -8,3 +8,23 @@
 **/.tmp-data
 **/.DS_Store
 apps/desktop
+**/*.log
+**/.github
+**/.husky
+**/docs
+**/.impeccable
+**/.data
+**/.vscode
+**/.idea
+**/.history
+Casks
+
+# Only the staged, locked Concord K artifact archive may enter the build
+# context from .cache/; Docker build verifies its digest against the lock.
+.cache/*
+!.cache/concord-k
+!.cache/concord-k/**
+
+# Never send local environment files to the Docker daemon.
+**/.env
+**/.env.*

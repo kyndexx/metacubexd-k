@@ -1,0 +1,82 @@
+name: k-server
+
+on:
+  push:
+    branches:
+      - k/stable
+  workflow_dispatch:
+
+permissions:
+  actions: read
+  contents: read
+
+concurrency:
+  group: k-server-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  linux-amd64:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: '22'
+
+      - name: Offline static checks
+        run: bash apps/server/scripts/k-static-check.sh
+
+      # Best-effort public read attempt using ONLY the built-in github.token
+      # (actions:read, contents:read), scoped to this download step. It is not
+      # proven that this repository-scoped token can read kyndexx/concord-k;
+      # if gh api is denied or the temporary artifact expired (14-day
+      # retention), no PAT/new credential is added. Recover offline with the
+      # same-SHA256 tar.gz:
+      #   CONCORD_K_ARCHIVE=/path/concord-k-linux-amd64.tar.gz \
+      #     node apps/server/scripts/k-stage-concord.mjs \
+      #       --lock apps/server/concord-k.lock --out .cache/concord-k
+      # Docker build verifies the archive digest again against concord-k.lock.
+      - name: Stage locked concord-k linux/amd64 archive
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node apps/server/scripts/k-stage-concord.mjs --lock apps/server/concord-k.lock --out .cache/concord-k
+
+      - name: Build Linux verification image
+        run: |
+          set -euo pipefail
+          docker buildx build \
+            --platform linux/amd64 \
+            --target verify \
+            --load \
+            -f apps/server/Dockerfile \
+            -t metacubexd-k-server:verify \
+            .
+
+      - name: Linux Agent/server typecheck and tests
+        run: |
+          set -euo pipefail
+          docker run --rm \
+            --network none \
+            --cap-drop ALL \
+            --security-opt no-new-privileges \
+            metacubexd-k-server:verify
+
+      - name: Build linux/amd64 server image
+        run: |
+          set -euo pipefail
+          docker buildx build \
+            --platform linux/amd64 \
+            --load \
+            -f apps/server/Dockerfile \
+            -t metacubexd-k-server:ci \
+            .
+
+      - name: Verify isolated server container
+        run: bash apps/server/scripts/k-container-test.sh metacubexd-k-server:ci
