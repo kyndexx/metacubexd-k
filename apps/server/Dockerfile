@@ -51,6 +51,11 @@ RUN pnpm --filter @metacubexd/server... build
 # Not used by the runtime image. CI runs this through an isolated container
 # (--network none) to cover POSIX permission behavior with synthetic fixtures.
 FROM server AS verify
+# Agent's kernel/unzip-entry POSIX test extracts a real ZIP via the `unzip`
+# CLI. Keep this tool in the verification layer only (never the runtime image).
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends unzip \
+ && rm -rf /var/lib/apt/lists/*
 CMD ["sh", "-lc", "pnpm --filter @metacubexd/agent typecheck && pnpm --filter @metacubexd/agent test && pnpm --filter @metacubexd/server typecheck && pnpm --filter @metacubexd/server test"]
 
 # ---- Stage 3: verify + extract the locked Concord K runtime files ----
