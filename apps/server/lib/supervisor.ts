@@ -7,7 +7,7 @@ export interface ServerEnv {
   clashApiPort: number
   mixedPort: number
   dataDir: string
-  mihomoBin: string
+  concordBin: string
   controlToken: string
   clashSecret: string
   githubToken: string
@@ -26,7 +26,10 @@ export function serverEnv(): ServerEnv {
     clashApiPort: int(process.env.CLASH_API_PORT, 9090),
     mixedPort: int(process.env.MIXED_PORT, 7890),
     dataDir: process.env.DATA_DIR ?? '/data',
-    mihomoBin: process.env.MIHOMO_BIN ?? '/usr/local/bin/mihomo',
+    // Concord is the server kernel. The legacy MIHOMO_BIN is intentionally
+    // ignored so an old compose/env override cannot swap the binary, and a
+    // missing/failed Concord never falls back to mihomo.
+    concordBin: process.env.CONCORD_BIN || '/usr/local/bin/concord',
     controlToken: process.env.CONTROL_TOKEN ?? '',
     clashSecret: process.env.CLASH_SECRET ?? '',
     githubToken: process.env.GITHUB_TOKEN ?? '',
@@ -40,22 +43,25 @@ let agentSingleton: Agent | undefined
 
 /**
  * Module-singleton agent. Built once per process from serverEnv():
- * homeDir/profilesDir/activeConfigPath live under DATA_DIR; the kernel binary
- * is MIHOMO_BIN; agentToken comes from CONTROL_TOKEN (empty => unauthenticated,
- * which the auth middleware treats as "no token configured").
+ * homeDir/profilesDir/activeConfigPath live under DATA_DIR; the kernel is
+ * always Concord (binary CONCORD_BIN or /usr/local/bin/concord); agentToken
+ * comes from CONTROL_TOKEN (empty => unauthenticated, which the auth middleware
+ * treats as "no token configured").
  */
 export function getAgent(): Agent {
   if (agentSingleton) return agentSingleton
   const env = serverEnv()
   agentSingleton = createAgent({
-    binaryPath: env.mihomoBin,
+    kernel: 'concord',
+    lifecycleLock: true,
+    binaryPath: env.concordBin,
     homeDir: env.dataDir,
     profilesDir: join(env.dataDir, 'profiles'),
     activeConfigPath: join(env.dataDir, 'active.yaml'),
     agentToken: env.controlToken || undefined,
     scheduledBackup: true,
     // The agent's supervisor injects these into the active config before
-    // spawning mihomo (per Plan 02). external-controller must bind 0.0.0.0 so
+    // spawning Concord (per Plan 02). external-controller must bind 0.0.0.0 so
     // the published container port is reachable; secret is CLASH_SECRET.
     externalController: `0.0.0.0:${env.clashApiPort}`,
     secret: env.clashSecret,

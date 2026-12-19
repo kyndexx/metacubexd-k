@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { diffDocument } from '@metacubexd/config-editor'
 import { describe, expect, it, vi } from 'vitest'
+import { createLifecycleLock } from './lifecycle'
 import { createProfileConfigEditor } from './profile-editor'
 import { createProfileStore } from './profiles'
 
@@ -146,10 +147,93 @@ describe('profile config editor', () => {
     const opened = await editor.open('id2')
     const patch = diffDocument(opened.editableYaml, 'mode: global\n')
 
-    await expect(editor.apply('id2', patch)).rejects.toThrow('restart failed')
+    await expect(editor.apply('id2', patch)).rejects.toThrow(/restart failed/)
     expect(await profiles.read('id2')).toBe('mode: direct\n')
     expect(await profiles.getActiveId()).toBe('id1')
     expect(readFileSync(activeConfigPath, 'utf8')).toBe('mode: rule\n')
+    // The last-known-good config remains available as the backup, not the
+    // failed candidate; /kernel/rollback restores good content.
+    expect(readFileSync(`${activeConfigPath}.bak`, 'utf8')).toBe(
+      'mode: rule\n',
+    )
+    expect(await profiles.rollback()).toBe(true)
+    expect(readFileSync(activeConfigPath, 'utf8')).toBe('mode: rule\n')
+  })
+
+  it('reports a rollback restart failure instead of swallowing it', async () => {
+    const home = mkdtempSync(join(tmpdir(), 'mcxd-editor-rollback-fail-'))
+    const profiles = createProfileStore({
+      dir: join(home, 'profiles'),
+      activeConfigPath: join(home, 'active.yaml'),
+      idGen: () => 'local',
+    })
+    await profiles.create({ name: 'local', content: 'mode: rule\n' })
+    await profiles.setActive('local')
+    const editor = createProfileConfigEditor({
+      profiles,
+      supervisor: supervisor(
+        vi.fn(async () => {
+          throw new Error('restart failed')
+        }),
+      ),
+      homeDir: home,
+    })
+    const opened = await editor.open('local')
+    await expect(
+      editor.apply('local', diffDocument(opened.editableYaml, 'mode: global\n')),
+    ).rejects.toThrow(/rollback failed/)
+  })
+
+  it('preserves the last-known-good .bak when resetManagedOverlay fails to start', async () => {
+    const home = mkdtempSync(join(tmpdir(), 'mcxd-editor-reset-bak-'))
+    const activeConfigPath = join(home, 'active.yaml')
+    let sequence = 0
+    const profiles = createProfileStore({
+      dir: join(home, 'profiles'),
+      activeConfigPath,
+      fetch: (async () =>
+        new Response(
+          'proxies:\n  - { name: node, type: direct }\n',
+        )) as typeof fetch,
+      idGen: () => `id${++sequence}`,
+    })
+    const remote = await profiles.importFromUrl('https://example.test/sub', 'r')
+    await profiles.create({ name: 'old', content: 'mode: direct\n' })
+    const editor = createProfileConfigEditor({
+      profiles,
+      supervisor: supervisor(),
+      homeDir: home,
+    })
+    const opened = await editor.open(remote.id)
+    await editor.apply(
+      remote.id,
+      diffDocument(
+        opened.editableYaml,
+        'proxies:\n  - { name: node, type: reject }\n',
+      ),
+    )
+    // Establish a known last-known-good backup (old local profile).
+    await profiles.setActive('id2')
+    await profiles.setActive(remote.id)
+    const backupBefore = readFileSync(`${activeConfigPath}.bak`, 'utf8')
+    const activeBefore = readFileSync(activeConfigPath, 'utf8')
+
+    const failingEditor = createProfileConfigEditor({
+      profiles,
+      supervisor: supervisor(
+        vi.fn(async () => {
+          throw new Error('restart failed')
+        }),
+      ),
+      homeDir: home,
+    })
+    await expect(failingEditor.resetManagedOverlay(remote.id)).rejects.toThrow(
+      /restart failed/,
+    )
+    expect(readFileSync(activeConfigPath, 'utf8')).toBe(activeBefore)
+    expect(readFileSync(`${activeConfigPath}.bak`, 'utf8')).toBe(backupBefore)
+    expect(await profiles.rollback()).toBe(true)
+    expect(readFileSync(activeConfigPath, 'utf8')).toBe('mode: direct\n')
   })
 
   it('leaves the profile and active config untouched when validation fails', async () => {
@@ -242,6 +326,55 @@ describe('profile config editor', () => {
     expect((await profiles.list()).find((meta) => meta.id === 'id1')).toEqual(
       expect.objectContaining({ editorStatus: 'clean' }),
     )
+  })
+
+  it('holds the shared lifecycle lock across apply until restart settles', async () => {
+    const home = mkdtempSync(join(tmpdir(), 'mcxd-editor-lock-'))
+    const profiles = createProfileStore({
+      dir: join(home, 'profiles'),
+      activeConfigPath: join(home, 'active.yaml'),
+      idGen: () => 'local',
+    })
+    await profiles.create({ name: 'local', content: 'mode: rule\n' })
+    await profiles.setActive('local')
+    const lifecycle = createLifecycleLock()
+    let release!: () => void
+    let markStarted!: () => void
+    const gate = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    const started = new Promise<void>((resolve) => {
+      markStarted = resolve
+    })
+    const sup = supervisor(
+      vi.fn(async () => {
+        markStarted()
+        await gate
+        return state()
+      }),
+    )
+    const editor = createProfileConfigEditor({
+      profiles,
+      supervisor: sup,
+      homeDir: home,
+      lifecycle,
+    })
+    const opened = await editor.open('local')
+    const applying = editor.apply(
+      'local',
+      diffDocument(opened.editableYaml, 'mode: global\n'),
+    )
+    await started
+    let otherRan = false
+    const other = lifecycle.run(async () => {
+      otherRan = true
+    })
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    expect(otherRan).toBe(false)
+    release()
+    await applying
+    await other
+    expect(otherRan).toBe(true)
   })
 
   it('rolls back when supervisor.restart resolves with status:errored', async () => {

@@ -3,6 +3,7 @@ import type {
   ConfigPatchConflict,
   ConfigPatchV1,
 } from '@metacubexd/config-editor'
+import type { LifecycleLock } from './lifecycle'
 import type {
   KernelState,
   MihomoSupervisor,
@@ -14,6 +15,13 @@ import {
   diffDocument,
   openDocument,
 } from '@metacubexd/config-editor'
+import {
+  errorMessage,
+  lifecycleForStore,
+  restartChecked,
+  runRollbackSteps,
+  withLifecycle,
+} from './lifecycle'
 import {
   ConfigPatchConflictError,
   parseVisualPatch,
@@ -61,6 +69,7 @@ export interface ProfileConfigEditorOptions {
   profiles: ProfileStore
   supervisor: MihomoSupervisor
   homeDir: string
+  lifecycle?: LifecycleLock
 }
 
 export class ProfileEditorConflictError extends Error {
@@ -86,6 +95,7 @@ export function createProfileConfigEditor(
   options: ProfileConfigEditorOptions,
 ): ProfileConfigEditor {
   const { profiles, supervisor, homeDir } = options
+  const lifecycle = options.lifecycle ?? lifecycleForStore(profiles)
 
   async function findProfile(id: string): Promise<ProfileMeta> {
     const meta = (await profiles.list()).find((item) => item.id === id)
@@ -221,171 +231,140 @@ export function createProfileConfigEditor(
     id: string,
     patch: ConfigPatchV1,
   ): Promise<ProfileEditorApplyResult> {
-    const before = await editableState(id)
-    const result = await buildPreviewFromState(id, before, patch)
-    if (result.conflicts.length) {
-      throw new ProfileEditorConflictError(result.conflicts)
-    }
-    const errors = result.diagnostics.filter(
-      (diagnostic) => diagnostic.severity === 'error',
-    )
-    if (errors.length) throw new ProfileEditorValidationError(errors)
+    return withLifecycle(lifecycle, async () => {
+      const before = await editableState(id)
+      const result = await buildPreviewFromState(id, before, patch)
+      if (result.conflicts.length) {
+        throw new ProfileEditorConflictError(result.conflicts)
+      }
+      const errors = result.diagnostics.filter(
+        (diagnostic) => diagnostic.severity === 'error',
+      )
+      if (errors.length) throw new ProfileEditorValidationError(errors)
 
-    const validation = await validateCandidateYaml(
-      homeDir,
-      supervisor,
-      result.composedYaml,
-      `.editor-${id}-`,
-    )
-    if (!validation.valid) {
-      throw new ProfileEditorValidationError([], validation.message)
-    }
-
-    // Detect concurrent base-profile edits or background refreshes that landed
-    // while `mihomo -t` was validating so we never clobber newer data.
-    const latestBaseYaml = await profiles.read(id)
-    if (latestBaseYaml !== before.baseYaml) {
-      throw new ProfileEditorConflictError([])
-    }
-
-    const previousActiveId = await profiles.getActiveId()
-    const originalProfileContent = before.baseYaml
-    const originalOverlayContent = before.overlayContent
-    let createdOverlayId: string | undefined
-    try {
-      if (before.profile.type === 'remote') {
-        const content = visualPatchContent(result.patch)
-        if (before.overlay) {
-          await profiles.update(before.overlay.id, {
-            content,
-            editorStatus: 'clean',
-          })
-        } else {
-          const created = await profiles.create({
-            name: visualOverlayName(before.profile.name),
-            type: 'merge',
-            content,
-            baseProfileId: id,
-            managedBy: 'visual-editor',
-            editorStatus: 'clean',
-          })
-          createdOverlayId = created.id
-        }
-        await profiles.update(id, { editorStatus: 'clean' })
-      } else {
-        await profiles.update(id, { content: result.editableYaml })
+      const validation = await validateCandidateYaml(
+        homeDir,
+        supervisor,
+        result.composedYaml,
+        `.editor-${id}-`,
+      )
+      if (!validation.valid) {
+        throw new ProfileEditorValidationError([], validation.message)
       }
 
-      await profiles.setActive(id)
-      const kernel = await supervisor.restart()
-      // Real MihomoSupervisor.restart() resolves with status:'errored' when the
-      // kernel fails to start rather than rejecting — treat that as a failed
-      // activation so we roll back to the previous working config.
-      if (kernel.status === 'errored') {
-        throw new Error(
-          kernel.lastError ||
-            'kernel failed to restart after applying profile changes',
-        )
+      // Detect concurrent base-profile edits or background refreshes that landed
+      // while the kernel was validating so we never clobber newer data.
+      const latestBaseYaml = await profiles.read(id)
+      if (latestBaseYaml !== before.baseYaml) {
+        throw new ProfileEditorConflictError([])
       }
-      const profile = await findProfile(id)
-      return {
-        profile,
-        activeId: id,
-        revision: result.revision,
-        kernel,
-      }
-    } catch (error) {
-      // Restore every persisted input before restoring the running profile.
-      if (before.profile.type === 'remote') {
-        if (before.overlay && originalOverlayContent !== undefined) {
-          await profiles
-            .update(before.overlay.id, {
-              content: originalOverlayContent,
-              editorStatus: before.overlay.editorStatus ?? null,
+
+      const restorePoint = await profiles.createRollbackPoint(id)
+      try {
+        if (before.profile.type === 'remote') {
+          const content = visualPatchContent(result.patch)
+          if (before.overlay) {
+            await profiles.update(before.overlay.id, {
+              content,
+              editorStatus: 'clean',
             })
-            .catch(() => {})
-        } else if (createdOverlayId) {
-          await profiles.delete(createdOverlayId).catch(() => {})
+          } else {
+            await profiles.create({
+              name: visualOverlayName(before.profile.name),
+              type: 'merge',
+              content,
+              baseProfileId: id,
+              managedBy: 'visual-editor',
+              editorStatus: 'clean',
+            })
+          }
+          await profiles.update(id, { editorStatus: 'clean' })
+        } else {
+          await profiles.update(id, { content: result.editableYaml })
         }
-      } else {
-        await profiles
-          .update(id, { content: originalProfileContent })
-          .catch(() => {})
+
+        const activation = await profiles.activateCandidate(
+          id,
+          result.composedYaml,
+        )
+        if (!activation) throw new ProfileEditorConflictError([])
+        const kernel = await restartChecked(supervisor)
+        const profile = await findProfile(id)
+        return {
+          profile,
+          activeId: id,
+          revision: result.revision,
+          kernel,
+        }
+      } catch (error) {
+        // Restore exact profile/overlay/index/active/.bak/state bytes before
+        // restarting the previous kernel. Never swallow rollback failures.
+        try {
+          await runRollbackSteps([
+            restorePoint,
+            () => restartChecked(supervisor),
+          ])
+        } catch (rollbackError) {
+          throw new Error(
+            `${errorMessage(error)}; rollback failed: ${errorMessage(rollbackError)}`,
+          )
+        }
+        throw error
       }
-      await profiles
-        .update(id, { editorStatus: before.profile.editorStatus ?? null })
-        .catch(() => {})
-      if (previousActiveId) {
-        await profiles.setActive(previousActiveId).catch(() => {})
-        await supervisor.restart().catch(() => {})
-      } else {
-        await profiles.resetActive().catch(() => {})
-        await supervisor.restart().catch(() => {})
-      }
-      throw error
-    }
+    })
   }
 
   async function resetManagedOverlay(
     id: string,
   ): Promise<KernelState | undefined> {
-    const list = await profiles.list()
-    const overlay = findManagedOverlay(list, id)
-    if (!overlay) return undefined
-    const base = list.find((meta) => meta.id === id)
-    if (!base) throw new ProfileNotFoundError(id)
-    const active = (await profiles.getActiveId()) === id
-    const overlayContent = await profiles.read(overlay.id)
-    const emptyPatch: ConfigPatchV1 = {
-      version: 1,
-      baseRevision: '',
-      operations: [],
-    }
-    const candidate = await profiles.compose(id, {
-      managedOverlayContent: visualPatchContent(emptyPatch),
-    })
-    const validation = await validateCandidateYaml(
-      homeDir,
-      supervisor,
-      candidate.content,
-      `.editor-reset-${id}-`,
-    )
-    if (!validation.valid) {
-      throw new ProfileEditorValidationError([], validation.message)
-    }
+    return withLifecycle(lifecycle, async () => {
+      const list = await profiles.list()
+      const overlay = findManagedOverlay(list, id)
+      if (!overlay) return undefined
+      const base = list.find((meta) => meta.id === id)
+      if (!base) throw new ProfileNotFoundError(id)
+      const active = (await profiles.getActiveId()) === id
+      const candidate = await profiles.compose(id, {
+        omitManagedOverlay: true,
+      })
+      const validation = await validateCandidateYaml(
+        homeDir,
+        supervisor,
+        candidate.content,
+        `.editor-reset-${id}-`,
+      )
+      if (!validation.valid) {
+        throw new ProfileEditorValidationError([], validation.message)
+      }
 
-    await profiles.delete(overlay.id)
-    try {
-      if (!active) return undefined
-      await profiles.setActive(id)
-      const kernel = await supervisor.restart()
-      if (kernel.status === 'errored') {
-        throw new Error(
-          kernel.lastError ||
-            'kernel failed to restart after resetting managed overlay',
+      if (!active) {
+        await profiles.delete(overlay.id)
+        return undefined
+      }
+
+      const restorePoint = await profiles.createRollbackPoint(id)
+      try {
+        await profiles.delete(overlay.id)
+        const activation = await profiles.activateCandidate(
+          id,
+          candidate.content,
         )
+        if (!activation) throw new ProfileEditorConflictError([])
+        return await restartChecked(supervisor)
+      } catch (error) {
+        try {
+          await runRollbackSteps([
+            restorePoint,
+            () => restartChecked(supervisor),
+          ])
+        } catch (rollbackError) {
+          throw new Error(
+            `${errorMessage(error)}; rollback failed: ${errorMessage(rollbackError)}`,
+          )
+        }
+        throw error
       }
-      return kernel
-    } catch (error) {
-      await profiles
-        .create({
-          name: overlay.name,
-          type: 'merge',
-          content: overlayContent,
-          baseProfileId: id,
-          managedBy: 'visual-editor',
-          editorStatus: overlay.editorStatus,
-        })
-        .catch(() => {})
-      await profiles
-        .update(id, { editorStatus: base.editorStatus ?? null })
-        .catch(() => {})
-      if (active) {
-        await profiles.setActive(id).catch(() => {})
-        await supervisor.restart().catch(() => {})
-      }
-      throw error
-    }
+    })
   }
 
   return { open, preview, apply, resetManagedOverlay }

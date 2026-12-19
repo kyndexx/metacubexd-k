@@ -10,7 +10,7 @@ import { getAgent } from '../lib/supervisor'
 // action cover recovery.
 export default defineNitroPlugin((nitroApp) => {
   const { supervisor, scheduler, backupScheduler } = getAgent()
-  console.log('[kernel] starting bundled mihomo on boot…')
+  console.log('[kernel] starting bundled Concord K on boot…')
   supervisor
     .start()
     .then((s) =>

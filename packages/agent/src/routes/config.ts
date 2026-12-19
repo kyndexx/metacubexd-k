@@ -1,5 +1,6 @@
 import type { Router } from 'h3'
 import type { ControlRouterDeps } from '../http'
+import type { LifecycleLock } from '../lifecycle'
 import { readFile as defaultReadFile } from 'node:fs/promises'
 import {
   createError,
@@ -9,10 +10,17 @@ import {
   setResponseStatus,
 } from 'h3'
 import {
+  restartChecked,
+  runRollbackSteps,
+  withLifecycle,
+} from '../lifecycle'
+import { validateCandidateYaml } from '../validate-candidate'
+import {
   CONTROL_PREFIX,
   optionalBooleanField,
   readObjectBody,
   requireStringField,
+  restartActivatedConfig,
   withControlErrors,
 } from './helpers'
 
@@ -20,14 +28,16 @@ export function registerConfigRoutes(
   router: Router,
   deps: Pick<
     ControlRouterDeps,
-    'supervisor' | 'profiles' | 'activeConfigPath' | 'readFile'
-  >,
+    'supervisor' | 'profiles' | 'homeDir' | 'activeConfigPath' | 'readFile'
+  > & { lifecycle?: LifecycleLock },
 ): void {
   const {
     supervisor,
     profiles,
+    homeDir,
     activeConfigPath,
     readFile = defaultReadFile,
+    lifecycle,
   } = deps
 
   router.get(
@@ -42,31 +52,48 @@ export function registerConfigRoutes(
   router.put(
     `${CONTROL_PREFIX}/config`,
     defineEventHandler(async (event) => {
-      const activeId = await profiles.getActiveId()
-      if (!activeId) {
-        setResponseStatus(event, 409)
-        return { error: 'no active profile' }
-      }
       const body = await readObjectBody(event)
       const content = requireStringField(body, 'content', { allowEmpty: true })
-      return withControlErrors(async () => {
-        const previousContent = await profiles.read(activeId)
-        await profiles.update(activeId, { content })
-        await profiles.setActive(activeId)
-        const validation = await supervisor.validate(activeConfigPath)
-        if (!validation.valid) {
-          await profiles
-            .update(activeId, { content: previousContent })
-            .catch(() => {})
-          await profiles.rollback().catch(() => {})
-          throw createError({
-            statusCode: 400,
-            statusMessage: 'profile validation failed',
-            data: { error: validation.message },
+      return withControlErrors(() =>
+        withLifecycle(lifecycle, async () => {
+          const activeId = await profiles.getActiveId()
+          if (!activeId) {
+            setResponseStatus(event, 409)
+            return { error: 'no active profile' }
+          }
+          const previousContent = await profiles.read(activeId)
+          // Compose and validate the candidate without overwriting the active
+          // config; only the same validated candidate may be committed.
+          const composed = await profiles.compose(activeId, {
+            profileContent: content,
           })
-        }
-        return supervisor.restart()
-      })
+          const validation = await validateCandidateYaml(
+            homeDir,
+            supervisor,
+            composed.content,
+            '.config-',
+          )
+          if (!validation.valid) {
+            throw createError({
+              statusCode: 400,
+              statusMessage: 'profile validation failed',
+              data: { error: validation.message },
+            })
+          }
+          const activation = await profiles.activateConfigCandidate(
+            activeId,
+            previousContent,
+            content,
+            composed.content,
+          )
+          return restartActivatedConfig(supervisor, () =>
+            runRollbackSteps([
+              activation.restore,
+              () => restartChecked(supervisor),
+            ]),
+          )
+        }),
+      )
     }),
   )
 
@@ -103,35 +130,54 @@ export function registerConfigRoutes(
   router.put(
     `${CONTROL_PREFIX}/config/section`,
     defineEventHandler(async (event) => {
-      const activeId = await profiles.getActiveId()
-      if (!activeId) {
-        setResponseStatus(event, 409)
-        return { error: 'no active profile' }
-      }
       const body = await readObjectBody(event)
       const key = requireStringField(body, 'key')
       const restart = optionalBooleanField(body, 'restart')
       const value = body.value
 
-      return withControlErrors(async () => {
-        const previousValue = await profiles.getSection(activeId, key)
-        await profiles.setSection(activeId, key, value)
-        await profiles.setActive(activeId)
-        if (restart === false) return supervisor.getState()
-        const validation = await supervisor.validate(activeConfigPath)
-        if (!validation.valid) {
-          await profiles
-            .setSection(activeId, key, previousValue)
-            .catch(() => {})
-          await profiles.rollback().catch(() => {})
-          throw createError({
-            statusCode: 400,
-            statusMessage: 'profile validation failed',
-            data: { error: validation.message },
-          })
-        }
-        return supervisor.restart()
-      })
+      return withControlErrors(() =>
+        withLifecycle(lifecycle, async () => {
+          const activeId = await profiles.getActiveId()
+          if (!activeId) {
+            setResponseStatus(event, 409)
+            return { error: 'no active profile' }
+          }
+          // Preview entirely in memory: validation failures must not rewrite
+          // local comments or create/update a remote managed overlay.
+          const preview = await profiles.previewSetSection(
+            activeId,
+            key,
+            value,
+          )
+          const validation = await validateCandidateYaml(
+            homeDir,
+            supervisor,
+            preview.content,
+            '.section-',
+          )
+          if (!validation.valid) {
+            throw createError({
+              statusCode: 400,
+              statusMessage: 'profile validation failed',
+              data: { error: validation.message },
+            })
+          }
+          const activation = await profiles.activateSectionCandidate(
+            activeId,
+            key,
+            value,
+            preview.content,
+            preview.revision,
+          )
+          if (restart === false) return supervisor.getState()
+          return restartActivatedConfig(supervisor, () =>
+            runRollbackSteps([
+              activation.restore,
+              () => restartChecked(supervisor),
+            ]),
+          )
+        }),
+      )
     }),
   )
 }

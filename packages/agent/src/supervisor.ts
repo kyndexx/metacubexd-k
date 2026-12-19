@@ -9,10 +9,12 @@ import type {
 import { spawn as nodeSpawn } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
 import { existsSync } from 'node:fs'
-import { readFile, writeFile } from 'node:fs/promises'
+import { chmod, readFile, writeFile } from 'node:fs/promises'
+import { resolve } from 'node:path'
 import { StringDecoder } from 'node:string_decoder'
 import treeKillDefault from 'tree-kill'
 import { parse } from 'yaml'
+import { evaluateConcordCheck } from './concord'
 
 export interface SupervisorDeps {
   spawn?: (cmd: string, args: string[], opts?: object) => ChildProcess
@@ -62,6 +64,7 @@ export function createSupervisor(
     (treeKillDefault as unknown as NonNullable<SupervisorDeps['treeKill']>)
   const now = deps.now ?? Date.now
   const platform = deps.platform ?? process.platform
+  const kernel = opts.kernel ?? 'mihomo'
   const setTimer = deps.setTimer ?? ((fn, ms) => setTimeout(fn, ms))
   const clearTimer = deps.clearTimer ?? ((h) => clearTimeout(h))
 
@@ -286,7 +289,10 @@ export function createSupervisor(
       ...(mixedPort != null ? [`mixed-port: ${mixedPort}`] : []),
       '',
     ].join('\n')
-    await writeFile(opts.activeConfigPath, header + kept)
+    await writeFile(opts.activeConfigPath, header + kept, { mode: 0o600 })
+    if (process.platform !== 'win32') {
+      await chmod(opts.activeConfigPath, 0o600)
+    }
   }
 
   function cancelStabilityReset(): void {
@@ -341,12 +347,12 @@ export function createSupervisor(
       throw err
     }
 
-    const proc = spawn(binaryPath, [
-      '-d',
-      opts.homeDir,
-      '-f',
-      opts.activeConfigPath,
-    ])
+    const proc = spawn(
+      binaryPath,
+      kernel === 'concord'
+        ? ['run', '-d', opts.homeDir, '-c', opts.activeConfigPath]
+        : ['-d', opts.homeDir, '-f', opts.activeConfigPath],
+    )
     child = proc
     setState({ pid: proc.pid ?? undefined, startedAt: now() })
 
@@ -380,7 +386,7 @@ export function createSupervisor(
         setState({ status: 'stopped', lastExitCode: code, pid: undefined })
       }
     })
-    proc.on('error', (err: Error) => {
+    proc.on('error', (err: Error & { code?: string }) => {
       if (child !== proc) return
       // Spawn errors (e.g. ENOENT/EACCES) never emit 'exit'; clear `child`
       // immediately so a subsequent stop()/restart() cannot deadlock waiting on
@@ -389,7 +395,10 @@ export function createSupervisor(
       cancelStabilityReset()
       setState({
         status: 'errored',
-        lastError: err.message,
+        lastError:
+          kernel === 'concord'
+            ? `concord failed to start${err.code ? ` (${err.code})` : ''}`
+            : err.message,
         pid: undefined,
       })
     })
@@ -462,23 +471,39 @@ export function createSupervisor(
       binaryPath = path
     },
     async validate(configPath) {
-      return new Promise((resolve) => {
-        const proc = spawn(binaryPath, [
-          '-t',
-          '-d',
-          opts.homeDir,
-          '-f',
-          configPath,
-        ])
+      return new Promise((resolveResult) => {
+        const concord = kernel === 'concord'
+        const proc = concord
+          ? spawn(
+              binaryPath,
+              ['-t', '-c', resolve(opts.homeDir, configPath)],
+              { cwd: resolve(opts.homeDir) },
+            )
+          : spawn(binaryPath, [
+              '-t',
+              '-d',
+              opts.homeDir,
+              '-f',
+              configPath,
+            ])
         let out = ''
-        proc.stdout?.on('data', (c: Buffer) => (out += c.toString()))
-        proc.stderr?.on('data', (c: Buffer) => (out += c.toString()))
+        let stdout = ''
+        const onData = (c: Buffer) => (out += c.toString())
+        const onStdout = (c: Buffer) => (stdout += c.toString())
+        proc.stdout?.on('data', concord ? onStdout : onData)
+        proc.stderr?.on('data', onData)
 
         let settled = false
         let timeoutHandle: ReturnType<typeof setTimeout> | undefined
         let killGraceHandle: ReturnType<typeof setTimeout> | undefined
         let timedOut = false
         const timeoutResult = () => {
+          if (concord) {
+            return {
+              valid: false,
+              message: `validate timeout after ${validateTimeoutMs}ms`,
+            }
+          }
           const detail = out.trim()
           return {
             valid: false,
@@ -490,7 +515,7 @@ export function createSupervisor(
           settled = true
           if (timeoutHandle !== undefined) clearTimer(timeoutHandle)
           if (killGraceHandle !== undefined) clearTimer(killGraceHandle)
-          resolve(result)
+          resolveResult(result)
           return true
         }
 
@@ -522,15 +547,26 @@ export function createSupervisor(
           }
         }, validateTimeoutMs)
         proc.on('exit', (code: number | null) => {
+          if (timedOut) {
+            finish(timeoutResult())
+            return
+          }
+          if (concord) {
+            finish(evaluateConcordCheck(stdout, code))
+            return
+          }
+          finish({ valid: code === 0, message: out.trim() })
+        })
+        proc.on('error', (err: Error & { code?: string }) => {
           finish(
             timedOut
               ? timeoutResult()
-              : { valid: code === 0, message: out.trim() },
-          )
-        })
-        proc.on('error', (err: Error) => {
-          finish(
-            timedOut ? timeoutResult() : { valid: false, message: err.message },
+              : {
+                  valid: false,
+                  message: concord
+                    ? `concord validation failed to start${err.code ? ` (${err.code})` : ''}`
+                    : err.message,
+                },
           )
         })
       })

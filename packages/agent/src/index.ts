@@ -9,6 +9,7 @@ import type {
 import { createBackupScheduler } from './backup-scheduler'
 import { createControlRouter } from './http'
 import { MIHOMO_VERSION } from './kernel/assets'
+import { lifecycleForStore } from './lifecycle'
 import { createProfileConfigEditor } from './profile-editor'
 import { createProfileStore } from './profiles'
 import { applyActiveRefresh } from './refresh-apply'
@@ -19,6 +20,7 @@ import { createSupervisor } from './supervisor'
 export const AGENT_VERSION = '0.0.0'
 
 export { isControlTokenValid, parseBearer, safeEqual } from './auth'
+export { evaluateConcordCheck } from './concord'
 export { createControlRouter } from './http'
 export type { ControlRouterDeps } from './http'
 export { ARCH_MAP, MIHOMO_VERSION, mihomoAsset } from './kernel/assets'
@@ -78,6 +80,9 @@ export type CreateAgentOptions = CreateSupervisorOptions & {
   systemProxy?: SystemProxyController // OS proxy controller; enables 'system-proxy'
   kernelManager?: KernelManager // kernel version mgmt; enables 'kernel-version'
   tunController?: TunController // TUN mode controller; enables 'tun'
+  // Explicit server Concord transaction-lock path. Default false keeps the
+  // desktop/mihomo write-queue-only ordering (avoids TUN restart lock inversion).
+  lifecycleLock?: boolean
 }
 
 export interface AgentInfo {
@@ -96,8 +101,10 @@ export function createAgent(opts: CreateAgentOptions) {
     // the user's script transforms never apply. Default to a real one so the
     // feature works across every Runtime Form (server/desktop) out of the box.
     scriptRunner: opts.scriptRunner ?? createScriptRunner(),
+    lifecycleLock: opts.lifecycleLock === true,
   })
   const supervisor = createSupervisor(opts)
+  const lifecycle = lifecycleForStore(profiles)
   const backupScheduler = opts.scheduledBackup && opts.agentToken
     ? createBackupScheduler({ homeDir: opts.homeDir, profiles })
     : undefined
@@ -105,6 +112,7 @@ export function createAgent(opts: CreateAgentOptions) {
     profiles,
     supervisor,
     homeDir: opts.homeDir,
+    lifecycle,
   })
   const { systemProxy, kernelManager, tunController } = opts
   const info = (): AgentInfo => {
@@ -134,11 +142,12 @@ export function createAgent(opts: CreateAgentOptions) {
       kernel: {
         bundled: true,
         path: opts.binaryPath,
-        // Fall back to the bundled kernel's version when the supervisor has not
-        // observed a running kernel yet (fresh launch / stopped without ever
-        // starting). Otherwise the dashboard shows "-" for the kernel version
-        // until the kernel runs once, even though the bundled version is known.
-        version: supervisor.getState().version ?? MIHOMO_VERSION,
+        // Fall back to the bundled mihomo version when the supervisor has not
+        // observed a running kernel yet. Concord reports its own version from
+        // /version, so never label it with the mihomo version.
+        version:
+          supervisor.getState().version ??
+          (opts.kernel === 'concord' ? undefined : MIHOMO_VERSION),
       },
       features,
     }
@@ -155,6 +164,7 @@ export function createAgent(opts: CreateAgentOptions) {
     systemProxy,
     kernelManager,
     tunController,
+    lifecycle,
   })
   // Wire the auto-update scheduler to the same profiles store. NOT started here
   // — the server boot plugin starts it (the Desktop App builds its own scheduler
@@ -165,7 +175,10 @@ export function createAgent(opts: CreateAgentOptions) {
   const scheduler = createProfileScheduler({
     profiles,
     apply: (id) =>
-      applyActiveRefresh(profiles, supervisor, id, { homeDir: opts.homeDir }),
+      applyActiveRefresh(profiles, supervisor, id, {
+        homeDir: opts.homeDir,
+        lifecycle,
+      }),
   })
   return {
     supervisor,

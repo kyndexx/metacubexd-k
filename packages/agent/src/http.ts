@@ -2,6 +2,7 @@ import type { App, H3Event } from 'h3'
 import type { readFile as defaultReadFile } from 'node:fs/promises'
 import type { BackupScheduler } from './backup-scheduler'
 import type { AgentInfo } from './index'
+import type { LifecycleLock } from './lifecycle'
 import type { ProfileConfigEditor } from './profile-editor'
 import type {
   KernelManager,
@@ -20,6 +21,7 @@ import {
   setResponseStatus,
 } from 'h3'
 import { isControlTokenValid } from './auth'
+import { lifecycleForStore } from './lifecycle'
 import { registerBackupRoutes } from './routes/backup'
 import { registerCapabilityRoutes } from './routes/capabilities'
 import { registerConfigRoutes } from './routes/config'
@@ -43,12 +45,17 @@ export interface ControlRouterDeps {
   geoFetch?: typeof fetch // override for tests; defaults to global fetch
   createWebdavClient?: typeof defaultCreateWebdavClient // override for tests
   readFile?: typeof defaultReadFile // override for tests; defaults to fs/promises readFile
+  lifecycle?: LifecycleLock // shared kernel lifecycle mutex
 }
 
 export function createControlRouter(deps: ControlRouterDeps): App {
   const app = createApp()
   const router = createRouter()
   const { token } = deps
+  const resolved = {
+    ...deps,
+    lifecycle: deps.lifecycle ?? lifecycleForStore(deps.profiles),
+  } as ControlRouterDeps & { lifecycle?: LifecycleLock }
 
   function isPublic(path: string): boolean {
     return (
@@ -77,12 +84,12 @@ export function createControlRouter(deps: ControlRouterDeps): App {
     }),
   )
 
-  registerKernelRoutes(router, deps)
-  registerProfileRoutes(router, deps)
+  registerKernelRoutes(router, resolved)
+  registerProfileRoutes(router, resolved)
   registerEditorRoutes(router, deps.profileEditor)
-  registerConfigRoutes(router, deps)
-  registerBackupRoutes(router, deps)
-  registerCapabilityRoutes(router, deps)
+  registerConfigRoutes(router, resolved)
+  registerBackupRoutes(router, resolved)
+  registerCapabilityRoutes(router, resolved)
 
   app.use(router)
   return app

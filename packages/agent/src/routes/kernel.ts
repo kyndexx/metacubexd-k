@@ -1,8 +1,10 @@
 import type { Router } from 'h3'
 import type { ControlRouterDeps } from '../http'
+import type { LifecycleLock } from '../lifecycle'
 import type { KernelLogLine, KernelState } from '../types'
 import { createEventStream, defineEventHandler, setResponseStatus } from 'h3'
 import { fetchGeoAssets } from '../kernel/geo'
+import { withLifecycle } from '../lifecycle'
 import { CONTROL_PREFIX } from './helpers'
 
 export function registerKernelRoutes(
@@ -10,9 +12,9 @@ export function registerKernelRoutes(
   deps: Pick<
     ControlRouterDeps,
     'supervisor' | 'profiles' | 'info' | 'homeDir' | 'geoFetch'
-  >,
+  > & { lifecycle?: LifecycleLock },
 ): void {
-  const { supervisor, profiles, info, homeDir, geoFetch } = deps
+  const { supervisor, profiles, info, homeDir, geoFetch, lifecycle } = deps
 
   router.get(
     `${CONTROL_PREFIX}/health`,
@@ -29,39 +31,49 @@ export function registerKernelRoutes(
   )
   router.post(
     `${CONTROL_PREFIX}/kernel/start`,
-    defineEventHandler(() => supervisor.start()),
+    defineEventHandler(() =>
+      withLifecycle(lifecycle, () => supervisor.start()),
+    ),
   )
   router.post(
     `${CONTROL_PREFIX}/kernel/stop`,
-    defineEventHandler(() => supervisor.stop()),
+    defineEventHandler(() =>
+      withLifecycle(lifecycle, () => supervisor.stop()),
+    ),
   )
   router.post(
     `${CONTROL_PREFIX}/kernel/restart`,
-    defineEventHandler(() => supervisor.restart()),
+    defineEventHandler(() =>
+      withLifecycle(lifecycle, () => supervisor.restart()),
+    ),
   )
 
   // Restore the last-known-good Active Config (the .bak snapshot written by the
   // previous setActive) and restart (#2109). 404 when no backup exists.
   router.post(
     `${CONTROL_PREFIX}/kernel/rollback`,
-    defineEventHandler(async (event) => {
-      const restored = await profiles.rollback()
-      if (!restored) {
-        setResponseStatus(event, 404)
-        return { error: 'no backup config to roll back to' }
-      }
-      return supervisor.restart()
-    }),
+    defineEventHandler((event) =>
+      withLifecycle(lifecycle, async () => {
+        const restored = await profiles.rollback()
+        if (!restored) {
+          setResponseStatus(event, 404)
+          return { error: 'no backup config to roll back to' }
+        }
+        return supervisor.restart()
+      }),
+    ),
   )
 
   // Reset Active Config to a minimal file, drop activeId, and restart on
-  // Mihomo defaults (#2109).
+  // defaults (#2109).
   router.post(
     `${CONTROL_PREFIX}/kernel/recover`,
-    defineEventHandler(async () => {
-      await profiles.resetActive()
-      return supervisor.restart()
-    }),
+    defineEventHandler(() =>
+      withLifecycle(lifecycle, async () => {
+        await profiles.resetActive()
+        return supervisor.restart()
+      }),
+    ),
   )
 
   // ---- Kernel logs (SSE) ----

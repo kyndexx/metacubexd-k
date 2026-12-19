@@ -1,9 +1,10 @@
 import type { ConfigObject } from '@metacubexd/config-editor'
 import type { ScriptRunner } from './script'
 import type { ProfileMeta, ProfileStore } from './types'
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { existsSync } from 'node:fs'
 import {
+  chmod,
   copyFile,
   mkdir,
   readFile,
@@ -11,7 +12,7 @@ import {
   rm,
   writeFile,
 } from 'node:fs/promises'
-import { join, resolve } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
 import {
   applyPatch,
   diffDocument,
@@ -19,6 +20,11 @@ import {
   replaceDocumentData,
 } from '@metacubexd/config-editor'
 import { parse, stringify } from 'yaml'
+import {
+  bindLifecycleLock,
+  createLifecycleLock,
+  errorMessage,
+} from './lifecycle'
 import {
   ConfigPatchConflictError,
   isPlainObject,
@@ -38,6 +44,9 @@ export interface ProfileStoreOptions {
   // Runs enabled 'script' profiles during setActive. Injected so tests use a
   // fake (no real worker). Absent runner => script profiles are skipped.
   scriptRunner?: ScriptRunner
+  // Explicit server transaction-lock path (Concord server). Default false
+  // preserves the desktop/mihomo write-queue-only ordering.
+  lifecycleLock?: boolean
 }
 
 interface StateFile {
@@ -87,6 +96,65 @@ export class ProfileInvalidOperationError extends Error {
   }
 }
 
+export class ProfileCandidateConflictError extends Error {
+  constructor() {
+    super('profile changed during validation')
+    this.name = 'ProfileCandidateConflictError'
+  }
+}
+
+const PRIVATE_FILE_MODE = 0o600
+const PRIVATE_DIR_MODE = 0o700
+
+function restrictModeEnabled(): boolean {
+  return process.platform !== 'win32'
+}
+
+async function readOptionalText(path: string): Promise<string | undefined> {
+  try {
+    return await readFile(path, 'utf8')
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined
+    throw error
+  }
+}
+
+function combineErrors(primary: unknown, rollback: unknown): Error {
+  return new Error(
+    `${errorMessage(primary)}; rollback failed: ${errorMessage(rollback)}`,
+  )
+}
+
+interface RollbackSnapshot {
+  profileContent?: string
+  overlayId?: string
+  overlayContent?: string
+  indexContent?: string
+  stateContent?: string
+  activeConfigContent?: string
+  backupContent?: string
+}
+
+interface ActiveSnapshot {
+  stateContent?: string
+  activeConfigContent?: string
+  backupContent?: string
+}
+
+function revisionOf(snapshot: RollbackSnapshot): string {
+  const hash = createHash('sha256')
+  for (const part of [
+    snapshot.profileContent,
+    snapshot.overlayId,
+    snapshot.overlayContent,
+    snapshot.indexContent,
+  ]) {
+    hash.update(part ?? '\u0000')
+    hash.update('\u0000')
+  }
+  return hash.digest('hex')
+}
+
 export function findManagedOverlay(
   list: ProfileMeta[],
   baseId: string,
@@ -101,6 +169,9 @@ export function findManagedOverlay(
 
 export function createProfileStore(opts: ProfileStoreOptions): ProfileStore {
   const { dir, activeConfigPath, scriptRunner } = opts
+  const lifecycle = opts.lifecycleLock ? createLifecycleLock() : undefined
+  const runExclusive = <T>(work: () => Promise<T>): Promise<T> =>
+    lifecycle ? lifecycle.run(work) : work()
   const doFetch = opts.fetch ?? fetch
   const subscriptionTimeoutMs = opts.subscriptionTimeoutMs ?? 30_000
   const idGen = opts.idGen ?? (() => randomUUID())
@@ -109,17 +180,34 @@ export function createProfileStore(opts: ProfileStoreOptions): ProfileStore {
   const profilePath = (id: string) => join(dir, `${id}.yaml`)
 
   async function ensureDir(): Promise<void> {
-    await mkdir(dir, { recursive: true })
+    // Private profile storage. Do not touch an existing shared parent; only
+    // this profile directory is restricted to its owner.
+    await mkdir(dir, { recursive: true, mode: PRIVATE_DIR_MODE })
+    if (restrictModeEnabled()) await chmod(dir, PRIVATE_DIR_MODE)
+  }
+
+  async function ensureActiveParent(): Promise<void> {
+    // DATA_DIR may be an operator-managed/shared mount: create a missing
+    // parent privately, but never chmod an already-existing parent directory.
+    await mkdir(dirname(activeConfigPath), {
+      recursive: true,
+      mode: PRIVATE_DIR_MODE,
+    })
   }
 
   async function atomicWrite(path: string, content: string): Promise<void> {
     const temporary = `${path}.${randomUUID()}.tmp`
-    await writeFile(temporary, content)
+    await writeFile(temporary, content, { mode: PRIVATE_FILE_MODE })
     try {
+      if (restrictModeEnabled()) await chmod(temporary, PRIVATE_FILE_MODE)
       await rename(temporary, path)
     } finally {
       await rm(temporary, { force: true })
     }
+  }
+
+  async function restrictFile(path: string): Promise<void> {
+    if (restrictModeEnabled()) await chmod(path, PRIVATE_FILE_MODE)
   }
 
   async function readIndex(): Promise<ProfileMeta[]> {
@@ -142,10 +230,133 @@ export function createProfileStore(opts: ProfileStoreOptions): ProfileStore {
     await atomicWrite(statePath, `${JSON.stringify(s, null, 2)}\n`)
   }
 
+  async function readRawIndex(): Promise<{
+    content?: string
+    entries: ProfileMeta[]
+  }> {
+    const content = await readOptionalText(indexPath)
+    if (content === undefined) return { entries: [] }
+    return { content, entries: JSON.parse(content) as ProfileMeta[] }
+  }
+
+  async function restoreFile(
+    path: string,
+    content: string | undefined,
+  ): Promise<void> {
+    if (content === undefined) {
+      await rm(path, { force: true })
+      return
+    }
+    await ensureActiveParentUnless(path)
+    await atomicWrite(path, content)
+  }
+
+  async function ensureActiveParentUnless(path: string): Promise<void> {
+    if (path === activeConfigPath || path === `${activeConfigPath}.bak`) {
+      await ensureActiveParent()
+    }
+  }
+
+  async function captureActiveSnapshot(): Promise<ActiveSnapshot> {
+    return {
+      stateContent: await readOptionalText(statePath),
+      activeConfigContent: await readOptionalText(activeConfigPath),
+      backupContent: await readOptionalText(`${activeConfigPath}.bak`),
+    }
+  }
+
+  async function restoreActiveSnapshot(
+    snapshot: ActiveSnapshot,
+  ): Promise<void> {
+    const failures: string[] = []
+    const attempt = async (step: () => Promise<void>) => {
+      try {
+        await step()
+      } catch (error) {
+        failures.push(errorMessage(error))
+      }
+    }
+    await attempt(() =>
+      restoreFile(activeConfigPath, snapshot.activeConfigContent),
+    )
+    const backup =
+      snapshot.backupContent ??
+      (snapshot.activeConfigContent !== undefined
+        ? snapshot.activeConfigContent
+        : undefined)
+    await attempt(() => restoreFile(`${activeConfigPath}.bak`, backup))
+    await attempt(() => restoreFile(statePath, snapshot.stateContent))
+    if (failures.length > 0) throw new Error(failures.join('; '))
+  }
+
+  async function captureRollbackSnapshot(
+    id: string,
+  ): Promise<RollbackSnapshot> {
+    const index = await readRawIndex()
+    const overlay = findManagedOverlay(index.entries, id)
+    return {
+      profileContent: await readOptionalText(profilePath(id)),
+      overlayId: overlay?.id,
+      overlayContent: overlay
+        ? await readOptionalText(profilePath(overlay.id))
+        : undefined,
+      indexContent: index.content,
+      stateContent: await readOptionalText(statePath),
+      activeConfigContent: await readOptionalText(activeConfigPath),
+      backupContent: await readOptionalText(`${activeConfigPath}.bak`),
+    }
+  }
+
+  async function restoreRollbackSnapshot(
+    snapshot: RollbackSnapshot,
+    id: string,
+  ): Promise<void> {
+    const failures: string[] = []
+    const attempt = async (step: () => Promise<void>) => {
+      try {
+        await step()
+      } catch (error) {
+        failures.push(errorMessage(error))
+      }
+    }
+    let currentOverlayId: string | undefined
+    try {
+      const current = await readRawIndex()
+      currentOverlayId = findManagedOverlay(current.entries, id)?.id
+    } catch (error) {
+      failures.push(errorMessage(error))
+    }
+    if (currentOverlayId && currentOverlayId !== snapshot.overlayId) {
+      const extraId = currentOverlayId
+      await attempt(() => rm(profilePath(extraId), { force: true }))
+    }
+    await attempt(() =>
+      restoreFile(profilePath(id), snapshot.profileContent),
+    )
+    if (snapshot.overlayId) {
+      await attempt(() =>
+        restoreFile(profilePath(snapshot.overlayId!), snapshot.overlayContent),
+      )
+    }
+    await attempt(() => restoreFile(indexPath, snapshot.indexContent))
+    await attempt(() => restoreFile(statePath, snapshot.stateContent))
+    await attempt(() =>
+      restoreFile(activeConfigPath, snapshot.activeConfigContent),
+    )
+    const backup =
+      snapshot.backupContent ??
+      (snapshot.activeConfigContent !== undefined
+        ? snapshot.activeConfigContent
+        : undefined)
+    await attempt(() => restoreFile(`${activeConfigPath}.bak`, backup))
+    if (failures.length > 0) throw new Error(failures.join('; '))
+  }
+
   async function writeActive(id: string, content: string): Promise<void> {
-    await mkdir(join(activeConfigPath, '..'), { recursive: true })
+    await ensureActiveParent()
     if (existsSync(activeConfigPath)) {
       await copyFile(activeConfigPath, `${activeConfigPath}.bak`)
+      await restrictFile(`${activeConfigPath}.bak`)
     }
     await atomicWrite(activeConfigPath, content)
     await writeState({ activeId: id })
@@ -225,6 +436,53 @@ export function createProfileStore(opts: ProfileStoreOptions): ProfileStore {
       ? applyPatch(baseYaml, stored)
       : { document: openDocument(baseYaml), conflicts: [] }
     return { overlay, baseYaml, document, conflicts }
+  }
+
+  async function computeSectionPlan(
+    id: string,
+    key: string,
+    value: unknown,
+  ): Promise<{ composedContent: string }> {
+    const meta = await findMeta(id)
+    if (meta.type === 'remote') {
+      const { overlay, baseYaml, document, conflicts } =
+        await editableRemote(id)
+      if (conflicts.length) throw new ConfigPatchConflictError(conflicts)
+      const data: ConfigObject = Object.fromEntries(
+        Object.entries(document.data).filter(([name]) => name !== key),
+      )
+      if (value != null) {
+        Object.defineProperty(data, key, {
+          value,
+          enumerable: true,
+          configurable: true,
+          writable: true,
+        })
+      }
+      const patch = diffDocument(baseYaml, replaceDocumentData(document, data))
+      const content = visualPatchContent(patch)
+      const composed =
+        overlay || patch.operations.length > 0
+          ? await store.compose(id, { managedOverlayContent: content })
+          : await store.compose(id)
+      return { composedContent: composed.content }
+    }
+    const parsed = parse(await readFile(profilePath(id), 'utf8')) as unknown
+    const doc: Record<string, unknown> = isPlainObject(parsed) ? parsed : {}
+    if (value == null) {
+      if (Object.hasOwn(doc, key)) delete doc[key]
+    } else {
+      Object.defineProperty(doc, key, {
+        value,
+        enumerable: true,
+        configurable: true,
+        writable: true,
+      })
+    }
+    const composed = await store.compose(id, {
+      profileContent: stringify(doc),
+    })
+    return { composedContent: composed.content }
   }
 
   const store: ProfileStore = {
@@ -350,25 +608,29 @@ export function createProfileStore(opts: ProfileStoreOptions): ProfileStore {
     async importFromUrl(url, name) {
       await ensureDir()
       const userAgent = 'clash.meta'
+      // Network I/O stays outside the lifecycle lock; only the index/profile
+      // write transaction serializes with activation/rollback/editor work.
       const { content, subscriptionInfo } = await fetchSubscription(
         url,
         userAgent,
       )
-      return withProfileWrite(dir, async () => {
-        const id = idGen()
-        const meta: ProfileMeta = {
-          id,
-          name: name ?? url,
-          type: 'remote',
-          url,
-          userAgent,
-          updatedAt: Date.now(),
-          ...(subscriptionInfo ? { subscriptionInfo } : {}),
-        }
-        await atomicWrite(profilePath(id), content)
-        await writeIndex([...(await readIndex()), meta])
-        return meta
-      })
+      return runExclusive(() =>
+        withProfileWrite(dir, async () => {
+          const id = idGen()
+          const meta: ProfileMeta = {
+            id,
+            name: name ?? url,
+            type: 'remote',
+            url,
+            userAgent,
+            updatedAt: Date.now(),
+            ...(subscriptionInfo ? { subscriptionInfo } : {}),
+          }
+          await atomicWrite(profilePath(id), content)
+          await writeIndex([...(await readIndex()), meta])
+          return meta
+        }),
+      )
     },
 
     async refresh(id) {
@@ -384,42 +646,44 @@ export function createProfileStore(opts: ProfileStoreOptions): ProfileStore {
         meta.url,
         userAgent,
       )
-      // Network I/O does not hold the queue. Re-read and change only this record
-      // under the same lock as every other mutation, preserving intervening
-      // additions, removals and metadata edits from the UI or another store.
-      return withProfileWrite(dir, async () => {
-        const list = await readIndex()
-        const current = list.find((item) => item.id === id)
-        if (!current) throw new ProfileNotFoundError(id)
-        if (
-          current.type !== 'remote' ||
-          current.url !== meta.url ||
-          (current.userAgent ?? 'clash.meta') !== userAgent ||
-          (await readFile(profilePath(id), 'utf8')) !== previousContent
-        ) {
-          throw new Error(
-            'profile changed while the subscription was refreshing',
-          )
-        }
-        await atomicWrite(profilePath(id), content)
-        current.updatedAt = Date.now()
-        if (subscriptionInfo) current.subscriptionInfo = subscriptionInfo
-        try {
-          await store.compose(id)
-          current.editorStatus = 'clean'
-        } catch (error) {
-          if (!(error instanceof ConfigPatchConflictError)) {
-            // The subscription was fetched and written: record it before
-            // reporting the compose failure, or the scheduler sees a stale
-            // updatedAt and fetches it again on every tick (#2278).
-            await writeIndex(list)
-            throw error
+      // Network I/O does not hold the write queue or lifecycle lock. Re-read
+      // and change only this record under the shared lock as every other
+      // mutation, preserving intervening additions/removals/edits.
+      return runExclusive(() =>
+        withProfileWrite(dir, async () => {
+          const list = await readIndex()
+          const current = list.find((item) => item.id === id)
+          if (!current) throw new ProfileNotFoundError(id)
+          if (
+            current.type !== 'remote' ||
+            current.url !== meta.url ||
+            (current.userAgent ?? 'clash.meta') !== userAgent ||
+            (await readFile(profilePath(id), 'utf8')) !== previousContent
+          ) {
+            throw new Error(
+              'profile changed while the subscription was refreshing',
+            )
           }
-          current.editorStatus = 'conflicted'
-        }
-        await writeIndex(list)
-        return current
-      })
+          await atomicWrite(profilePath(id), content)
+          current.updatedAt = Date.now()
+          if (subscriptionInfo) current.subscriptionInfo = subscriptionInfo
+          try {
+            await store.compose(id)
+            current.editorStatus = 'clean'
+          } catch (error) {
+            if (!(error instanceof ConfigPatchConflictError)) {
+              // The subscription was fetched and written: record it before
+              // reporting the compose failure, or the scheduler sees a stale
+              // updatedAt and fetches it again on every tick (#2278).
+              await writeIndex(list)
+              throw error
+            }
+            current.editorStatus = 'conflicted'
+          }
+          await writeIndex(list)
+          return current
+        }),
+      )
     },
 
     async getActiveId() {
@@ -437,6 +701,148 @@ export function createProfileStore(opts: ProfileStoreOptions): ProfileStore {
       if (content !== validatedContent) return false
       await writeActive(id, validatedContent)
       return true
+    },
+
+    async activateCandidate(id, validatedContent) {
+      const { content } = await store.compose(id)
+      if (content !== validatedContent) return null
+      const snapshot = await captureActiveSnapshot()
+      try {
+        await writeActive(id, validatedContent)
+      } catch (error) {
+        try {
+          await restoreActiveSnapshot(snapshot)
+        } catch (rollbackError) {
+          throw combineErrors(error, rollbackError)
+        }
+        throw error
+      }
+      return {
+        restore: () =>
+          runExclusive(() =>
+            withProfileWrite(dir, () => restoreActiveSnapshot(snapshot)),
+          ),
+      }
+    },
+
+    async activateIfCurrentCandidate(id, validatedContent) {
+      if ((await readState()).activeId !== id) return null
+      const { content } = await store.compose(id)
+      if (content !== validatedContent) return null
+      const snapshot = await captureActiveSnapshot()
+      try {
+        await writeActive(id, validatedContent)
+      } catch (error) {
+        try {
+          await restoreActiveSnapshot(snapshot)
+        } catch (rollbackError) {
+          throw combineErrors(error, rollbackError)
+        }
+        throw error
+      }
+      return {
+        restore: () =>
+          runExclusive(() =>
+            withProfileWrite(dir, () => restoreActiveSnapshot(snapshot)),
+          ),
+      }
+    },
+
+    async activateConfigCandidate(
+      id,
+      expectedBaseContent,
+      content,
+      validatedContent,
+    ) {
+      const currentBase = await readOptionalText(profilePath(id))
+      if (currentBase !== expectedBaseContent) {
+        throw new ProfileCandidateConflictError()
+      }
+      const preview = await store.compose(id, { profileContent: content })
+      if (preview.content !== validatedContent) {
+        throw new ProfileCandidateConflictError()
+      }
+      const snapshot = await captureRollbackSnapshot(id)
+      try {
+        await store.update(id, { content })
+        const composed = await store.compose(id)
+        if (composed.content !== validatedContent) {
+          throw new ProfileCandidateConflictError()
+        }
+        await writeActive(id, validatedContent)
+      } catch (error) {
+        try {
+          await restoreRollbackSnapshot(snapshot, id)
+        } catch (rollbackError) {
+          throw combineErrors(error, rollbackError)
+        }
+        throw error
+      }
+      return {
+        restore: () =>
+          runExclusive(() =>
+            withProfileWrite(dir, () =>
+              restoreRollbackSnapshot(snapshot, id),
+            ),
+          ),
+      }
+    },
+
+    async previewSetSection(id, key, value) {
+      const snapshot = await captureRollbackSnapshot(id)
+      const plan = await computeSectionPlan(id, key, value)
+      return {
+        content: plan.composedContent,
+        revision: revisionOf(snapshot),
+      }
+    },
+
+    async activateSectionCandidate(
+      id,
+      key,
+      value,
+      validatedContent,
+      revision,
+    ) {
+      const snapshot = await captureRollbackSnapshot(id)
+      if (revisionOf(snapshot) !== revision) {
+        throw new ProfileCandidateConflictError()
+      }
+      const plan = await computeSectionPlan(id, key, value)
+      if (plan.composedContent !== validatedContent) {
+        throw new ProfileCandidateConflictError()
+      }
+      try {
+        await store.setSection(id, key, value)
+        const composed = await store.compose(id)
+        if (composed.content !== validatedContent) {
+          throw new ProfileCandidateConflictError()
+        }
+        await writeActive(id, validatedContent)
+      } catch (error) {
+        try {
+          await restoreRollbackSnapshot(snapshot, id)
+        } catch (rollbackError) {
+          throw combineErrors(error, rollbackError)
+        }
+        throw error
+      }
+      return {
+        restore: () =>
+          runExclusive(() =>
+            withProfileWrite(dir, () =>
+              restoreRollbackSnapshot(snapshot, id),
+            ),
+          ),
+      }
+    },
+
+    async createRollbackPoint(id) {
+      const snapshot = await captureRollbackSnapshot(id)
+      return () =>
+        runExclusive(() =>
+          withProfileWrite(dir, () => restoreRollbackSnapshot(snapshot, id)),
+        )
     },
 
     async compose(id, overrides) {
@@ -469,6 +875,13 @@ export function createProfileStore(opts: ProfileStoreOptions): ProfileStore {
           // A scoped overlay only applies to its owning base; legacy overlays
           // have no scope and retain their global behavior.
           if (meta.baseProfileId && meta.baseProfileId !== id) continue
+          if (
+            overrides?.omitManagedOverlay &&
+            meta.managedBy === 'visual-editor' &&
+            meta.baseProfileId === id
+          ) {
+            continue
+          }
           const content =
             meta.managedBy === 'visual-editor' &&
             meta.baseProfileId === id &&
@@ -517,17 +930,20 @@ export function createProfileStore(opts: ProfileStoreOptions): ProfileStore {
     async rollback() {
       const bak = `${activeConfigPath}.bak`
       if (!existsSync(bak)) return false
-      await mkdir(join(activeConfigPath, '..'), { recursive: true })
+      await ensureActiveParent()
+      await restrictFile(bak)
       await copyFile(bak, activeConfigPath)
+      await restrictFile(activeConfigPath)
       return true
     },
 
     async resetActive() {
-      await mkdir(join(activeConfigPath, '..'), { recursive: true })
+      await ensureActiveParent()
       // Keep the broken config aside (same .bak channel) so an operator can still
       // inspect it on the volume after a reset-to-minimal recovery.
       if (existsSync(activeConfigPath)) {
         await copyFile(activeConfigPath, `${activeConfigPath}.bak`)
+        await restrictFile(`${activeConfigPath}.bak`)
       }
       // Empty body => the supervisor's injectClashConfig writes just its managed
       // header (external-controller/secret/mixed-port) and mihomo runs on its
@@ -604,20 +1020,64 @@ export function createProfileStore(opts: ProfileStoreOptions): ProfileStore {
     },
   }
 
-  return {
+  const result: ProfileStore = {
     ...store,
-    create: (...args) => withProfileWrite(dir, () => store.create(...args)),
-    update: (...args) => withProfileWrite(dir, () => store.update(...args)),
-    delete: (...args) => withProfileWrite(dir, () => store.delete(...args)),
+    // Every direct mutation acquires the shared lifecycle lock only when the
+    // server transaction-lock path is explicitly enabled around its
+    // write-queue transaction (reentrant for already-locked callers).
+    create: (...args) =>
+      runExclusive(() => withProfileWrite(dir, () => store.create(...args))),
+    update: (...args) =>
+      runExclusive(() => withProfileWrite(dir, () => store.update(...args))),
+    delete: (...args) =>
+      runExclusive(() => withProfileWrite(dir, () => store.delete(...args))),
     duplicate: (...args) =>
-      withProfileWrite(dir, () => store.duplicate(...args)),
+      runExclusive(() =>
+        withProfileWrite(dir, () => store.duplicate(...args)),
+      ),
     setActive: (...args) =>
-      withProfileWrite(dir, () => store.setActive(...args)),
+      runExclusive(() =>
+        withProfileWrite(dir, () => store.setActive(...args)),
+      ),
     setActiveIfCurrent: (...args) =>
-      withProfileWrite(dir, () => store.setActiveIfCurrent(...args)),
-    rollback: () => withProfileWrite(dir, () => store.rollback()),
-    resetActive: () => withProfileWrite(dir, () => store.resetActive()),
+      runExclusive(() =>
+        withProfileWrite(dir, () => store.setActiveIfCurrent(...args)),
+      ),
+    activateCandidate: (...args) =>
+      runExclusive(() =>
+        withProfileWrite(dir, () => store.activateCandidate(...args)),
+      ),
+    activateIfCurrentCandidate: (...args) =>
+      runExclusive(() =>
+        withProfileWrite(dir, () =>
+          store.activateIfCurrentCandidate(...args),
+        ),
+      ),
+    activateConfigCandidate: (...args) =>
+      runExclusive(() =>
+        withProfileWrite(dir, () => store.activateConfigCandidate(...args)),
+      ),
+    previewSetSection: (...args) =>
+      runExclusive(() =>
+        withProfileWrite(dir, () => store.previewSetSection(...args)),
+      ),
+    activateSectionCandidate: (...args) =>
+      runExclusive(() =>
+        withProfileWrite(dir, () => store.activateSectionCandidate(...args)),
+      ),
+    createRollbackPoint: (id) =>
+      runExclusive(() =>
+        withProfileWrite(dir, () => store.createRollbackPoint(id)),
+      ),
+    rollback: () =>
+      runExclusive(() => withProfileWrite(dir, () => store.rollback())),
+    resetActive: () =>
+      runExclusive(() => withProfileWrite(dir, () => store.resetActive())),
     setSection: (...args) =>
-      withProfileWrite(dir, () => store.setSection(...args)),
+      runExclusive(() =>
+        withProfileWrite(dir, () => store.setSection(...args)),
+      ),
   }
+  if (lifecycle) bindLifecycleLock(result, lifecycle)
+  return result
 }

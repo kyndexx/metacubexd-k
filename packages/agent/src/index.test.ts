@@ -56,6 +56,20 @@ describe('createAgent', () => {
     expect(info.kernel).toMatchObject({ bundled: true, path: '/fake/mihomo' })
   })
 
+  it('info().kernel does not report the mihomo version for Concord before it runs', () => {
+    const agent = createAgent({
+      ...opts(),
+      kernel: 'concord',
+      binaryPath: '/usr/local/bin/concord',
+    })
+    const info = agent.info()
+    expect(info.kernel).toMatchObject({
+      bundled: true,
+      path: '/usr/local/bin/concord',
+    })
+    expect(info.kernel.version).toBeUndefined()
+  })
+
   it('info().features always includes geo-assets (homeDir-backed, no controller)', () => {
     const agent = createAgent(opts())
     expect(agent.info().features).toContain('geo-assets')

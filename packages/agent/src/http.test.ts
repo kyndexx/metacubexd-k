@@ -1,15 +1,16 @@
 import type { AddressInfo } from 'node:net'
 import type { KernelState, ProfileMeta } from './types'
 import { Buffer } from 'node:buffer'
-import { mkdtempSync, readdirSync } from 'node:fs'
+import { mkdtempSync, readdirSync, readFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { basename, join } from 'node:path'
 import { toNodeListener } from 'h3'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { createControlRouter } from './http'
+import { createLifecycleLock } from './lifecycle'
 import { ProfileEditorConflictError } from './profile-editor'
-import { SubscriptionFetchError } from './profiles'
+import { createProfileStore, SubscriptionFetchError } from './profiles'
 import { TunPreconditionError } from './tun'
 
 function fakeState(over: Partial<KernelState> = {}): KernelState {
@@ -92,6 +93,51 @@ function makeDeps(token?: string) {
     })),
     getActiveId: vi.fn(async (): Promise<string | undefined> => undefined),
     setActive: vi.fn(async () => {}),
+    compose: vi.fn(async (
+      _id: string,
+      overrides?: { profileContent?: string },
+    ) => ({
+      content: overrides?.profileContent ?? 'mixed-port: 7890\n',
+      composition: [],
+    })),
+    activateCandidate: vi.fn(
+      async (_id: string, _content: string) => ({
+        restore: vi.fn(async () => {}),
+      }),
+    ),
+    activateIfCurrentCandidate: vi.fn(
+      async (_id: string, _content: string) => ({
+        restore: vi.fn(async () => {}),
+      }),
+    ),
+    activateConfigCandidate: vi.fn(
+      async (
+        _id: string,
+        _expectedBaseContent: string,
+        _content: string,
+        _validatedContent: string,
+      ) => ({
+        restore: vi.fn(async () => {}),
+      }),
+    ),
+    previewSetSection: vi.fn(
+      async (_id: string, _key: string, _value: unknown) => ({
+        content: 'mixed-port: 7890\n',
+        revision: 'rev1',
+      }),
+    ),
+    activateSectionCandidate: vi.fn(
+      async (
+        _id: string,
+        _key: string,
+        _value: unknown,
+        _validatedContent: string,
+        _revision: string,
+      ) => ({
+        restore: vi.fn(async () => {}),
+      }),
+    ),
+    createRollbackPoint: vi.fn(async (_id: string) => vi.fn(async () => {})),
     rollback: vi.fn(async () => true),
     resetActive: vi.fn(async () => {}),
     getSection: vi.fn(async (): Promise<unknown> => null),
@@ -117,6 +163,14 @@ async function mount(deps: ReturnType<typeof makeDeps>) {
   return {
     base: `http://127.0.0.1:${port}`,
     close: () => new Promise<void>((r) => server.close(() => r())),
+  }
+}
+
+async function waitFor(condition: () => boolean, timeoutMs = 2000) {
+  const deadline = Date.now() + timeoutMs
+  while (!condition()) {
+    if (Date.now() > deadline) throw new Error('waitFor timeout')
+    await new Promise((resolve) => setTimeout(resolve, 5))
   }
 }
 
@@ -393,8 +447,18 @@ describe('createControlRouter — profiles + SSE', () => {
     )
     expect(res.status).toBe(200)
     expect(deps.profiles.refresh).toHaveBeenCalledWith('p1')
-    expect(deps.profiles.setActive).toHaveBeenCalledWith('p1')
-    expect(deps.supervisor.validate).toHaveBeenCalledWith(deps.activeConfigPath)
+    expect(deps.supervisor.validate).toHaveBeenCalledOnce()
+    const validatedPath = (
+      deps.supervisor.validate.mock.calls as unknown as [string][]
+    )[0]![0]
+    expect(validatedPath.startsWith(join(deps.homeDir, '.activate-p1-'))).toBe(
+      true,
+    )
+    expect(deps.profiles.activateCandidate).toHaveBeenCalledWith(
+      'p1',
+      'mixed-port: 7890\n',
+    )
+    expect(deps.profiles.setActive).not.toHaveBeenCalled()
     expect(deps.supervisor.restart).toHaveBeenCalledOnce()
     const body = (await res.json()) as {
       meta: { id: string; type: string }
@@ -405,7 +469,7 @@ describe('createControlRouter — profiles + SSE', () => {
     expect(body.kernel.status).toBe('running')
   })
 
-  it('pOST /profiles/:id/refresh-and-activate returns 400 + restores prior when validation fails (#2109)', async () => {
+  it('pOST /profiles/:id/refresh-and-activate returns 400 without touching active config when validation fails (#2109)', async () => {
     const deps = makeDeps()
     deps.profiles.getActiveId = vi.fn(async () => 'old')
     deps.supervisor.validate = vi.fn(async () => ({
@@ -418,10 +482,32 @@ describe('createControlRouter — profiles + SSE', () => {
       { method: 'POST' },
     )
     expect(res.status).toBe(400)
-    // New (bad) candidate composed, then prior profile restored.
-    expect(deps.profiles.setActive).toHaveBeenCalledWith('p1')
-    expect(deps.profiles.setActive).toHaveBeenCalledWith('old')
+    // Bad candidate is rejected before commit, so existing active config is untouched.
+    expect(deps.profiles.activateCandidate).not.toHaveBeenCalled()
+    expect(deps.profiles.setActive).not.toHaveBeenCalled()
     expect(deps.supervisor.restart).not.toHaveBeenCalled()
+  })
+
+  it('pOST /profiles/:id/refresh-and-activate keeps the old active file when the same active profile fails to start', async () => {
+    const deps = makeDeps()
+    deps.profiles.getActiveId = vi.fn(async () => 'p1')
+    deps.supervisor.restart = vi
+      .fn()
+      .mockResolvedValueOnce(
+        fakeState({ status: 'errored', lastError: 'concord run exited 1' }),
+      )
+      .mockResolvedValueOnce(fakeState({ status: 'running' }))
+    srv = await mount(deps)
+    const res = await fetch(
+      `${srv.base}/api/control/profiles/p1/refresh-and-activate`,
+      { method: 'POST' },
+    )
+    expect(res.status).toBe(500)
+    const activation = await deps.profiles.activateCandidate.mock.results[0]!
+      .value
+    expect(activation.restore).toHaveBeenCalledOnce()
+    expect(deps.profiles.setActive).not.toHaveBeenCalled()
+    expect(deps.supervisor.restart).toHaveBeenCalledTimes(2)
   })
 
   it('pUT /api/control/profiles/:id passes through updateInterval (#2107)', async () => {
@@ -477,15 +563,326 @@ describe('createControlRouter — profiles + SSE', () => {
     const res = await fetch(`${srv.base}/api/control/profiles/p1/activate`, {
       method: 'POST',
     })
-    expect(deps.profiles.setActive).toHaveBeenCalledWith('p1')
-    expect(deps.supervisor.validate).toHaveBeenCalledWith(deps.activeConfigPath)
+    expect(deps.profiles.activateCandidate).toHaveBeenCalledWith(
+      'p1',
+      'mixed-port: 7890\n',
+    )
+    expect(deps.profiles.setActive).not.toHaveBeenCalled()
+    expect(deps.supervisor.validate).toHaveBeenCalledOnce()
+    const validatedPath = (
+      deps.supervisor.validate.mock.calls as unknown as [string][]
+    )[0]![0]
+    expect(validatedPath.startsWith(join(deps.homeDir, '.activate-p1-'))).toBe(
+      true,
+    )
     expect(deps.supervisor.restart).toHaveBeenCalledOnce()
     expect(((await res.json()) as Record<string, unknown>).status).toBe(
       'running',
     )
   })
 
-  it('pOST /api/control/profiles/:id/activate returns 400 + restores prior active when validation fails (#2109)', async () => {
+  it('pOST /api/control/profiles/:id/activate rolls back and restarts previous config when the kernel fails to start', async () => {
+    const deps = makeDeps()
+    deps.profiles.getActiveId = vi.fn(async () => 'old')
+    deps.supervisor.restart = vi
+      .fn()
+      .mockResolvedValueOnce(
+        fakeState({ status: 'errored', lastError: 'concord run exited 1' }),
+      )
+      .mockResolvedValueOnce(fakeState({ status: 'running' }))
+    srv = await mount(deps)
+    const res = await fetch(`${srv.base}/api/control/profiles/p1/activate`, {
+      method: 'POST',
+    })
+    expect(res.status).toBe(500)
+    expect(await res.json()).toMatchObject({
+      statusMessage: 'kernel failed to start',
+      data: { error: 'concord run exited 1' },
+    })
+    const activation = await deps.profiles.activateCandidate.mock.results[0]!
+      .value
+    expect(activation.restore).toHaveBeenCalledOnce()
+    expect(deps.supervisor.restart).toHaveBeenCalledTimes(2)
+  })
+
+  it('redacts credentials from kernel start failures', async () => {
+    const deps = makeDeps()
+    deps.supervisor.restart = vi
+      .fn()
+      .mockResolvedValueOnce(
+        fakeState({
+          status: 'errored',
+          lastError: 'start failed Authorization: Bearer hunter2',
+        }),
+      )
+      .mockResolvedValueOnce(fakeState({ status: 'running' }))
+    srv = await mount(deps)
+    const res = await fetch(`${srv.base}/api/control/profiles/p1/activate`, {
+      method: 'POST',
+    })
+    expect(res.status).toBe(500)
+    const body = (await res.json()) as { data: { error: string } }
+    expect(body.data.error).not.toContain('hunter2')
+    expect(body.data.error).toContain('[redacted]')
+  })
+
+  it('pOST /api/control/profiles/:id/activate reports a rollback failure instead of swallowing it', async () => {
+    const deps = makeDeps()
+    const restore = vi.fn(async () => {
+      throw new Error('disk full while restoring')
+    })
+    deps.profiles.activateCandidate = vi.fn(async () => ({ restore }))
+    deps.supervisor.restart = vi
+      .fn()
+      .mockResolvedValueOnce(
+        fakeState({ status: 'errored', lastError: 'concord run exited 1' }),
+      )
+      .mockResolvedValueOnce(fakeState({ status: 'running' }))
+    srv = await mount(deps)
+    const res = await fetch(`${srv.base}/api/control/profiles/p1/activate`, {
+      method: 'POST',
+    })
+    expect(res.status).toBe(500)
+    const body = (await res.json()) as {
+      statusMessage: string
+      data: { error: string }
+    }
+    expect(body.statusMessage).toBe('rollback failed')
+    expect(body.data.error).toContain('concord run exited 1')
+    expect(body.data.error).toContain('disk full while restoring')
+    expect(restore).toHaveBeenCalledOnce()
+  })
+
+  it('serializes concurrent activations so a failed rollback cannot overwrite a later success', async () => {
+    const deps = { ...makeDeps(), lifecycle: createLifecycleLock() }
+    let activeId: string | undefined = 'old'
+    const events: string[] = []
+    let releaseFirst!: () => void
+    let markFirstStarted!: () => void
+    const firstGate = new Promise<void>((resolve) => {
+      releaseFirst = resolve
+    })
+    const firstStarted = new Promise<void>((resolve) => {
+      markFirstStarted = resolve
+    })
+    deps.profiles.getActiveId = vi.fn(async () => activeId)
+    deps.profiles.compose = vi.fn(async (id: string) => {
+      events.push(`compose:${id}`)
+      return { content: `mode: ${id}\n`, composition: [] }
+    })
+    deps.profiles.activateCandidate = vi.fn(
+      async (id: string, _content: string) => {
+        events.push(`activate:${id}`)
+        const previous = activeId
+        activeId = id
+        return {
+          restore: vi.fn(async () => {
+            events.push(`restore:${id}`)
+            activeId = previous
+          }),
+        }
+      },
+    )
+    let restarts = 0
+    deps.supervisor.restart = vi.fn(async () => {
+      restarts++
+      events.push(`restart:${restarts}`)
+      if (restarts === 1) {
+        markFirstStarted()
+        await firstGate
+        return fakeState({ status: 'errored', lastError: 'first failed' })
+      }
+      return fakeState({ status: 'running' })
+    })
+    srv = await mount(deps)
+    const first = fetch(`${srv.base}/api/control/profiles/p1/activate`, {
+      method: 'POST',
+    })
+    await firstStarted
+    const second = fetch(`${srv.base}/api/control/profiles/p2/activate`, {
+      method: 'POST',
+    })
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    // The second activation waits for the first transaction to finish.
+    expect(events.some((event) => event.includes('p2'))).toBe(false)
+    releaseFirst()
+    const [r1, r2] = await Promise.all([first, second])
+    expect(r1.status).toBe(500)
+    expect(r2.status).toBe(200)
+    expect(events.indexOf('restore:p1')).toBeGreaterThan(-1)
+    expect(events.indexOf('restore:p1')).toBeLessThan(
+      events.indexOf('compose:p2'),
+    )
+    expect(activeId).toBe('p2')
+  })
+
+  it('serializes config writes behind an in-flight activation', async () => {
+    const deps = { ...makeDeps(), lifecycle: createLifecycleLock() }
+    const events: string[] = []
+    let releaseStart!: () => void
+    let markStarted!: () => void
+    const gate = new Promise<void>((resolve) => {
+      releaseStart = resolve
+    })
+    const started = new Promise<void>((resolve) => {
+      markStarted = resolve
+    })
+    deps.profiles.getActiveId = vi.fn(async () => 'p1')
+    deps.profiles.compose = vi.fn(
+      async (id: string, overrides?: { profileContent?: string }) => {
+        events.push(
+          overrides?.profileContent
+            ? `config:${id}:${overrides.profileContent}`
+            : `activate:${id}`,
+        )
+        return {
+          content: overrides?.profileContent ?? 'mixed-port: 7890\n',
+          composition: [],
+        }
+      },
+    )
+    let restarts = 0
+    deps.supervisor.restart = vi.fn(async () => {
+      restarts++
+      events.push(`restart:${restarts}`)
+      if (restarts === 1) {
+        markStarted()
+        await gate
+      }
+      return fakeState({ status: 'running' })
+    })
+    srv = await mount(deps)
+    const activation = fetch(
+      `${srv.base}/api/control/profiles/p1/activate`,
+      { method: 'POST' },
+    )
+    await started
+    const config = fetch(`${srv.base}/api/control/config`, {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ content: 'mode: global\n' }),
+    })
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    expect(events.some((event) => event.startsWith('config:'))).toBe(false)
+    releaseStart()
+    const [r1, r2] = await Promise.all([activation, config])
+    expect(r1.status).toBe(200)
+    expect(r2.status).toBe(200)
+    expect(events).toEqual([
+      'activate:p1',
+      'restart:1',
+      'config:p1:mode: global\n',
+      'restart:2',
+    ])
+  })
+
+  it('serializes manual rollback behind an in-flight activation', async () => {
+    const deps = { ...makeDeps(), lifecycle: createLifecycleLock() }
+    const events: string[] = []
+    let releaseStart!: () => void
+    let markStarted!: () => void
+    const gate = new Promise<void>((resolve) => {
+      releaseStart = resolve
+    })
+    const started = new Promise<void>((resolve) => {
+      markStarted = resolve
+    })
+    let restarts = 0
+    deps.supervisor.restart = vi.fn(async () => {
+      restarts++
+      events.push(`restart:${restarts}`)
+      if (restarts === 1) {
+        markStarted()
+        await gate
+      }
+      return fakeState({ status: 'running' })
+    })
+    deps.profiles.rollback = vi.fn(async () => {
+      events.push('rollback')
+      return true
+    })
+    srv = await mount(deps)
+    const activation = fetch(
+      `${srv.base}/api/control/profiles/p1/activate`,
+      { method: 'POST' },
+    )
+    await started
+    const rollback = fetch(`${srv.base}/api/control/kernel/rollback`, {
+      method: 'POST',
+    })
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    expect(deps.profiles.rollback).not.toHaveBeenCalled()
+    releaseStart()
+    const [r1, r2] = await Promise.all([activation, rollback])
+    expect(r1.status).toBe(200)
+    expect(r2.status).toBe(200)
+    expect(events).toEqual(['restart:1', 'rollback', 'restart:2'])
+  })
+
+  it('serializes refresh-and-activate behind another activation without rollback clobbering', async () => {
+    const deps = { ...makeDeps(), lifecycle: createLifecycleLock() }
+    let activeId: string | undefined = 'old'
+    const events: string[] = []
+    let releaseFirst!: () => void
+    let markFirstStarted!: () => void
+    const firstGate = new Promise<void>((resolve) => {
+      releaseFirst = resolve
+    })
+    const firstStarted = new Promise<void>((resolve) => {
+      markFirstStarted = resolve
+    })
+    deps.profiles.getActiveId = vi.fn(async () => activeId)
+    deps.profiles.compose = vi.fn(async (id: string) => {
+      events.push(`compose:${id}`)
+      return { content: `mode: ${id}\n`, composition: [] }
+    })
+    deps.profiles.activateCandidate = vi.fn(
+      async (id: string, _content: string) => {
+        events.push(`activate:${id}`)
+        const previous = activeId
+        activeId = id
+        return {
+          restore: vi.fn(async () => {
+            events.push(`restore:${id}`)
+            activeId = previous
+          }),
+        }
+      },
+    )
+    let restarts = 0
+    deps.supervisor.restart = vi.fn(async () => {
+      restarts++
+      events.push(`restart:${restarts}`)
+      if (restarts === 1) {
+        markFirstStarted()
+        await firstGate
+        return fakeState({ status: 'errored', lastError: 'refresh failed' })
+      }
+      return fakeState({ status: 'running' })
+    })
+    srv = await mount(deps)
+    const refreshed = fetch(
+      `${srv.base}/api/control/profiles/p1/refresh-and-activate`,
+      { method: 'POST' },
+    )
+    await firstStarted
+    const activated = fetch(
+      `${srv.base}/api/control/profiles/p2/activate`,
+      { method: 'POST' },
+    )
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    expect(events.some((event) => event.includes('p2'))).toBe(false)
+    releaseFirst()
+    const [r1, r2] = await Promise.all([refreshed, activated])
+    expect(r1.status).toBe(500)
+    expect(r2.status).toBe(200)
+    expect(activeId).toBe('p2')
+    expect(events.indexOf('restore:p1')).toBeLessThan(
+      events.indexOf('activate:p2'),
+    )
+  })
+
+  it('pOST /api/control/profiles/:id/activate returns 400 without overwriting active config when validation fails (#2109)', async () => {
     const deps = makeDeps()
     deps.profiles.getActiveId = vi.fn(async () => 'old')
     deps.supervisor.validate = vi.fn(async () => ({
@@ -501,9 +898,10 @@ describe('createControlRouter — profiles + SSE', () => {
       statusMessage: 'profile validation failed',
       data: { error: 'parse error near line 3' },
     })
-    expect(deps.profiles.setActive).toHaveBeenCalledWith('p1')
-    // Prior profile restored so the bad candidate does not persist.
-    expect(deps.profiles.setActive).toHaveBeenCalledWith('old')
+    // Candidate was validated before activation; nothing was overwritten.
+    expect(deps.supervisor.validate).toHaveBeenCalledOnce()
+    expect(deps.profiles.activateCandidate).not.toHaveBeenCalled()
+    expect(deps.profiles.setActive).not.toHaveBeenCalled()
     expect(deps.supervisor.restart).not.toHaveBeenCalled()
   })
 
@@ -523,7 +921,7 @@ describe('createControlRouter — profiles + SSE', () => {
     expect(validatedPath.startsWith(join(deps.homeDir, '.validate-p1-'))).toBe(
       true,
     )
-    expect(validatedPath.endsWith('/candidate.yaml')).toBe(true)
+    expect(basename(validatedPath)).toBe('candidate.yaml')
     expect(validatedPath).not.toBe('p1')
     expect(readdirSync(deps.homeDir)).toEqual([])
   })
@@ -1477,7 +1875,7 @@ describe('createControlRouter — config sections', () => {
     expect(deps.profiles.getSection).not.toHaveBeenCalled()
   })
 
-  it('pUT /api/control/config/section sets the section then re-activates + restarts', async () => {
+  it('pUT /api/control/config/section previews in memory, then commits + restarts', async () => {
     const deps = makeDeps()
     deps.profiles.getActiveId = vi.fn(async () => 'p1')
     srv = await mount(deps)
@@ -1487,10 +1885,20 @@ describe('createControlRouter — config sections', () => {
       body: JSON.stringify({ key: 'rules', value: ['MATCH,REJECT'] }),
     })
     expect(res.status).toBe(200)
-    expect(deps.profiles.setSection).toHaveBeenCalledWith('p1', 'rules', [
-      'MATCH,REJECT',
-    ])
-    expect(deps.profiles.setActive).toHaveBeenCalledWith('p1')
+    expect(deps.profiles.previewSetSection).toHaveBeenCalledWith(
+      'p1',
+      'rules',
+      ['MATCH,REJECT'],
+    )
+    expect(deps.profiles.activateSectionCandidate).toHaveBeenCalledWith(
+      'p1',
+      'rules',
+      ['MATCH,REJECT'],
+      'mixed-port: 7890\n',
+      'rev1',
+    )
+    expect(deps.profiles.setSection).not.toHaveBeenCalled()
+    expect(deps.profiles.setActive).not.toHaveBeenCalled()
     expect(deps.supervisor.restart).toHaveBeenCalledOnce()
     expect(((await res.json()) as Record<string, unknown>).status).toBe(
       'running',
@@ -1507,12 +1915,13 @@ describe('createControlRouter — config sections', () => {
       body: JSON.stringify({ key: 'allow-lan', value: true, restart: false }),
     })
     expect(res.status).toBe(200)
-    expect(deps.profiles.setSection).toHaveBeenCalledWith(
+    expect(deps.profiles.activateSectionCandidate).toHaveBeenCalledWith(
       'p1',
       'allow-lan',
       true,
+      'mixed-port: 7890\n',
+      'rev1',
     )
-    expect(deps.profiles.setActive).toHaveBeenCalledWith('p1')
     // The field was already hot-applied by the client's PATCH /configs — no
     // restart, so live connections survive while the change is persisted.
     expect(deps.supervisor.restart).not.toHaveBeenCalled()
@@ -1529,8 +1938,181 @@ describe('createControlRouter — config sections', () => {
       body: JSON.stringify({ key: 'dns', value: null }),
     })
     expect(res.status).toBe(200)
-    expect(deps.profiles.setSection).toHaveBeenCalledWith('p1', 'dns', null)
-    expect(deps.profiles.setActive).toHaveBeenCalledWith('p1')
+    expect(deps.profiles.activateSectionCandidate).toHaveBeenCalledWith(
+      'p1',
+      'dns',
+      null,
+      'mixed-port: 7890\n',
+      'rev1',
+    )
+  })
+
+  it('pUT /api/control/config updates profile only after candidate validation succeeds', async () => {
+    const deps = makeDeps()
+    deps.profiles.getActiveId = vi.fn(async () => 'p1')
+    srv = await mount(deps)
+    const content = 'mode: global\nproxies: []\n'
+    const res = await fetch(`${srv.base}/api/control/config`, {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ content }),
+    })
+    expect(res.status).toBe(200)
+    expect(deps.profiles.compose).toHaveBeenCalledWith('p1', {
+      profileContent: content,
+    })
+    expect(deps.profiles.compose).toHaveBeenCalledOnce()
+    expect(deps.supervisor.validate).toHaveBeenCalledOnce()
+    expect(deps.profiles.activateConfigCandidate).toHaveBeenCalledWith(
+      'p1',
+      'mixed-port: 7890\n',
+      content,
+      content,
+    )
+    expect(deps.profiles.update).not.toHaveBeenCalled()
+    expect(deps.profiles.setActive).not.toHaveBeenCalled()
+    expect(deps.supervisor.restart).toHaveBeenCalledOnce()
+    expect(readdirSync(deps.homeDir)).toEqual([])
+  })
+
+  it('pUT /api/control/config rejects a failed validation without overwriting existing config', async () => {
+    const deps = makeDeps()
+    deps.profiles.getActiveId = vi.fn(async () => 'p1')
+    deps.supervisor.validate = vi.fn(async () => ({
+      valid: false,
+      message: 'concord validation rejected dangerous warning(s): proxy_quarantined',
+    }))
+    srv = await mount(deps)
+    const res = await fetch(`${srv.base}/api/control/config`, {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ content: 'mode: rule\n' }),
+    })
+    expect(res.status).toBe(400)
+    expect(await res.json()).toMatchObject({
+      statusMessage: 'profile validation failed',
+      data: {
+        error:
+          'concord validation rejected dangerous warning(s): proxy_quarantined',
+      },
+    })
+    expect(deps.profiles.update).not.toHaveBeenCalled()
+    expect(deps.profiles.activateConfigCandidate).not.toHaveBeenCalled()
+    expect(deps.profiles.setActive).not.toHaveBeenCalled()
+    expect(deps.supervisor.restart).not.toHaveBeenCalled()
+    expect(readdirSync(deps.homeDir)).toEqual([])
+  })
+
+  it('pUT /api/control/config restores previous profile and active config when the kernel fails to start', async () => {
+    const restore = vi.fn(async () => {})
+    const deps = makeDeps()
+    deps.profiles.getActiveId = vi.fn(async () => 'p1')
+    deps.profiles.read = vi.fn(async () => 'old: true\n')
+    deps.profiles.activateConfigCandidate = vi.fn(async () => ({ restore }))
+    deps.supervisor.restart = vi
+      .fn()
+      .mockResolvedValueOnce(
+        fakeState({ status: 'errored', lastError: 'bad start' }),
+      )
+      .mockResolvedValueOnce(fakeState({ status: 'running' }))
+    srv = await mount(deps)
+    const res = await fetch(`${srv.base}/api/control/config`, {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ content: 'new: true\n' }),
+    })
+    expect(res.status).toBe(500)
+    expect(deps.profiles.activateConfigCandidate).toHaveBeenCalledWith(
+      'p1',
+      'old: true\n',
+      'new: true\n',
+      'new: true\n',
+    )
+    expect(restore).toHaveBeenCalledOnce()
+    expect(deps.supervisor.restart).toHaveBeenCalledTimes(2)
+  })
+
+  it('pUT /api/control/config reports a rollback failure', async () => {
+    const restore = vi.fn(async () => {
+      throw new Error('restore failed')
+    })
+    const deps = makeDeps()
+    deps.profiles.getActiveId = vi.fn(async () => 'p1')
+    deps.profiles.activateConfigCandidate = vi.fn(async () => ({ restore }))
+    deps.supervisor.restart = vi
+      .fn()
+      .mockResolvedValueOnce(
+        fakeState({ status: 'errored', lastError: 'bad start' }),
+      )
+      .mockResolvedValueOnce(fakeState({ status: 'running' }))
+    srv = await mount(deps)
+    const res = await fetch(`${srv.base}/api/control/config`, {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ content: 'new: true\n' }),
+    })
+    expect(res.status).toBe(500)
+    const body = (await res.json()) as {
+      statusMessage: string
+      data: { error: string }
+    }
+    expect(body.statusMessage).toBe('rollback failed')
+    expect(body.data.error).toContain('restore failed')
+  })
+
+  it('pUT /api/control/config/section restores previous section and active config when the kernel fails to start', async () => {
+    const restore = vi.fn(async () => {})
+    const deps = makeDeps()
+    deps.profiles.getActiveId = vi.fn(async () => 'p1')
+    deps.profiles.activateSectionCandidate = vi.fn(async () => ({ restore }))
+    deps.supervisor.restart = vi
+      .fn()
+      .mockResolvedValueOnce(
+        fakeState({ status: 'errored', lastError: 'bad start' }),
+      )
+      .mockResolvedValueOnce(fakeState({ status: 'running' }))
+    srv = await mount(deps)
+    const res = await fetch(`${srv.base}/api/control/config/section`, {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ key: 'rules', value: ['MATCH,REJECT'] }),
+    })
+    expect(res.status).toBe(500)
+    expect(deps.profiles.activateSectionCandidate).toHaveBeenCalledWith(
+      'p1',
+      'rules',
+      ['MATCH,REJECT'],
+      'mixed-port: 7890\n',
+      'rev1',
+    )
+    expect(restore).toHaveBeenCalledOnce()
+    expect(deps.supervisor.restart).toHaveBeenCalledTimes(2)
+  })
+
+  it('pUT /api/control/config/section rejects validation failure without writing profile or active config', async () => {
+    const deps = makeDeps()
+    deps.profiles.getActiveId = vi.fn(async () => 'p1')
+    deps.supervisor.validate = vi.fn(async () => ({
+      valid: false,
+      message: 'parse error near line 3',
+    }))
+    srv = await mount(deps)
+    const res = await fetch(`${srv.base}/api/control/config/section`, {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ key: 'rules', value: ['MATCH,REJECT'] }),
+    })
+    expect(res.status).toBe(400)
+    expect(deps.profiles.previewSetSection).toHaveBeenCalledWith(
+      'p1',
+      'rules',
+      ['MATCH,REJECT'],
+    )
+    expect(deps.profiles.activateSectionCandidate).not.toHaveBeenCalled()
+    expect(deps.profiles.setSection).not.toHaveBeenCalled()
+    expect(deps.profiles.setActive).not.toHaveBeenCalled()
+    expect(deps.supervisor.restart).not.toHaveBeenCalled()
+    expect(readdirSync(deps.homeDir)).toEqual([])
   })
 
   it('pUT /api/control/config/section returns 409 when there is no active profile', async () => {
@@ -1631,5 +2213,168 @@ describe('createControlRouter — config sections', () => {
       type: 'merge',
       enabled: false,
     })
+  })
+})
+
+describe('createControlRouter — concurrent store mutations during activation', () => {
+  let srv: Awaited<ReturnType<typeof mount>>
+  afterEach(async () => srv?.close())
+
+  it('keeps import, another profile refresh and WebDAV restore when a failed config restart rolls back', async () => {
+    const home = mkdtempSync(join(tmpdir(), 'mcxd-interleave-'))
+    const activeConfigPath = join(home, 'active.yaml')
+    let subBody = 'mode: direct\n'
+    const network = { import: false, refresh: false }
+    const store = createProfileStore({
+      dir: join(home, 'profiles'),
+      activeConfigPath,
+      lifecycleLock: true,
+      fetch: (async (url: string) => {
+        if (url.includes('sub2')) {
+          network.refresh = true
+          return new Response(subBody)
+        }
+        network.import = true
+        return new Response('mode: import\n')
+      }) as unknown as typeof fetch,
+    })
+    const remoteMeta = await store.importFromUrl(
+      'https://sub2.example/sub',
+      'remote',
+    )
+    const localMeta = await store.create({
+      name: 'local',
+      content: 'mode: rule\n',
+    })
+    await store.setActive(localMeta.id)
+    network.import = false
+    network.refresh = false
+
+    let releaseRestart!: () => void
+    let markRestartStarted!: () => void
+    const gate = new Promise<void>((resolve) => {
+      releaseRestart = resolve
+    })
+    const restartStarted = new Promise<void>((resolve) => {
+      markRestartStarted = resolve
+    })
+    let restarts = 0
+    const supervisor = {
+      getState: vi.fn(() => fakeState()),
+      start: vi.fn(async () => fakeState({ status: 'running' })),
+      stop: vi.fn(async () => fakeState()),
+      restart: vi.fn(async () => {
+        restarts++
+        if (restarts === 1) {
+          markRestartStarted()
+          await gate
+          return fakeState({ status: 'errored', lastError: 'bad start' })
+        }
+        return fakeState({ status: 'running' })
+      }),
+      validate: vi.fn(async () => ({ valid: true, message: 'ok' })),
+      on: vi.fn(),
+      off: vi.fn(),
+      dispose: vi.fn(async () => {}),
+    }
+    let restoreGetCalled = false
+    const createWebdavClient = vi.fn(() => ({
+      put: vi.fn(async () => {}),
+      mkcol: vi.fn(async () => {}),
+      remove: vi.fn(async () => {}),
+      get: vi.fn(async () => {
+        restoreGetCalled = true
+        return JSON.stringify({
+          version: 1,
+          profiles: [
+            {
+              meta: { id: 'x1', name: 'restored', type: 'local' },
+              content: 'mode: restored\n',
+            },
+          ],
+        })
+      }),
+    }))
+    const deps = {
+      supervisor,
+      profiles: store,
+      info: vi.fn(() => ({
+        hasAgent: true,
+        version: '0',
+        platform: { os: 'linux', arch: 'x64' },
+        kernel: { bundled: true, path: '/usr/local/bin/concord' },
+        features: ['profiles'],
+      })),
+      homeDir: home,
+      activeConfigPath,
+      createWebdavClient,
+    }
+    srv = await mount(deps as never)
+
+    const config = fetch(`${srv.base}/api/control/config`, {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ content: 'mode: global\n' }),
+    })
+    await restartStarted
+    // Activation now holds the lifecycle lock while the restart is pending.
+    subBody = 'mode: direct2\n'
+    const imported = fetch(`${srv.base}/api/control/profiles/import`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ url: 'https://import.example/sub', name: 'imported' }),
+    })
+    const refreshed = fetch(
+      `${srv.base}/api/control/profiles/${remoteMeta.id}/refresh`,
+      { method: 'POST' },
+    )
+    const restored = fetch(`${srv.base}/api/control/restore`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        webdav: { url: 'https://dav.example', username: 'u', password: 'p' },
+      }),
+    })
+
+    // Network I/O starts while the lock is held; only the storage writes wait.
+    await waitFor(
+      () => network.import && network.refresh && restoreGetCalled,
+    )
+    let mutationsSettled = false
+    void Promise.allSettled([imported, refreshed, restored]).then(() => {
+      mutationsSettled = true
+    })
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    expect(mutationsSettled).toBe(false)
+
+    releaseRestart()
+    const [configRes, importRes, refreshRes, restoreRes] = await Promise.all([
+      config,
+      imported,
+      refreshed,
+      restored,
+    ])
+    expect(configRes.status).toBe(500)
+    expect(importRes.status).toBe(200)
+    expect(refreshRes.status).toBe(200)
+    expect(restoreRes.status).toBe(200)
+
+    const list = await store.list()
+    expect(list.map((meta) => meta.name).sort()).toEqual(
+      ['imported', 'local', 'remote', 'restored'].sort(),
+    )
+    // Failed config activation rolled back its own profile/active changes.
+    expect(await store.read(localMeta.id)).toBe('mode: rule\n')
+    expect(readFileSync(activeConfigPath, 'utf8')).toBe('mode: rule\n')
+    // Concurrent completed refresh/import/restore survived the rollback.
+    expect(await store.read(remoteMeta.id)).toBe('mode: direct2\n')
+    const importedMeta = list.find((meta) => meta.name === 'imported')!
+    expect(await store.read(importedMeta.id)).toBe('mode: import\n')
+    const restoredMeta = list.find((meta) => meta.name === 'restored')!
+    expect(await store.read(restoredMeta.id)).toBe('mode: restored\n')
+    const yamlFiles = readdirSync(join(home, 'profiles'))
+      .filter((name) => name.endsWith('.yaml'))
+      .sort()
+    expect(yamlFiles).toEqual(list.map((meta) => `${meta.id}.yaml`).sort())
   })
 })

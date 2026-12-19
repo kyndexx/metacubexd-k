@@ -81,6 +81,9 @@ export function createProfileScheduler(
       // (success/failure) is surfaced to onResult when provided.
       let result: ProfileRefreshResult
       try {
+        // ProfileStore.refresh keeps subscription network I/O outside the
+        // per-store lifecycle lock and takes that same lock only for the
+        // index/profile write; apply() uses the same shared lock as well.
         await profiles.refresh(meta.id)
         await apply?.(meta.id)
         failures.delete(meta.id)

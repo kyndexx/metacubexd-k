@@ -1,4 +1,5 @@
 import type { H3Event } from 'h3'
+import type { KernelState, MihomoSupervisor } from '../types'
 import { ConfigPatchValidationError } from '@metacubexd/config-editor'
 import {
   createError,
@@ -6,12 +7,15 @@ import {
   readBody,
   setResponseStatus,
 } from 'h3'
+import { sanitizeConcordMessage } from '../concord'
+import { errorMessage } from '../lifecycle'
 import { ConfigPatchConflictError, isPlainObject } from '../merge'
 import {
   ProfileEditorConflictError,
   ProfileEditorValidationError,
 } from '../profile-editor'
 import {
+  ProfileCandidateConflictError,
   ProfileInvalidOperationError,
   ProfileNotFoundError,
   SubscriptionFetchError,
@@ -94,6 +98,71 @@ export function optionalNumberField(
   return value
 }
 
+export function kernelStartFailure(message?: string): Error {
+  return createError({
+    statusCode: 500,
+    statusMessage: 'kernel failed to start',
+    data: {
+      error: sanitizeConcordMessage(
+        message?.trim() || 'kernel did not become ready',
+      ),
+    },
+  })
+}
+
+export function rollbackFailure(
+  original: unknown,
+  rollback: unknown,
+): Error {
+  return createError({
+    statusCode: 500,
+    statusMessage: 'rollback failed',
+    data: {
+      error: `activation failed: ${sanitizeConcordMessage(errorMessage(original))}; rollback failed: ${sanitizeConcordMessage(errorMessage(rollback))}`,
+    },
+  })
+}
+
+export function profileChangedError(): Error {
+  return createError({
+    statusCode: 409,
+    statusMessage: 'profile changed during validation',
+    data: { error: 'profile changed during validation' },
+  })
+}
+
+/**
+ * Restart the kernel after activating a validated config. If the process does
+ * not reach running (precheck can pass while the real runtime still fails),
+ * run `rollback` to restore the previous active config and restart it, then
+ * report the failure instead of leaving the rejected config active. A rollback
+ * failure is surfaced, never swallowed.
+ */
+export async function restartActivatedConfig(
+  supervisor: Pick<MihomoSupervisor, 'restart'>,
+  rollback: () => Promise<void>,
+): Promise<KernelState> {
+  let kernel: KernelState | undefined
+  let failure: unknown
+  try {
+    kernel = await supervisor.restart()
+    if (kernel.status === 'errored') {
+      failure = kernel.lastError || 'kernel did not become ready'
+    }
+  } catch (error) {
+    failure = error
+  }
+  if (failure === undefined) return kernel!
+  try {
+    await rollback()
+  } catch (rollbackError) {
+    throw rollbackFailure(failure, rollbackError)
+  }
+  throw kernelStartFailure(
+    typeof failure === 'string' ? failure : errorMessage(failure),
+  )
+}
+
 export function unavailableHandler(capability: string) {
   return defineEventHandler((event) => {
     setResponseStatus(event, 404)
@@ -128,6 +197,9 @@ export async function withControlErrors<T>(
         statusMessage: error.message,
         data: { error: error.message },
       })
+    }
+    if (error instanceof ProfileCandidateConflictError) {
+      throw profileChangedError()
     }
     if (error instanceof ConfigPatchValidationError) {
       throw createError({

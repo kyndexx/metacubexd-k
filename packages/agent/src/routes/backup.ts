@@ -1,5 +1,6 @@
 import type { Router } from 'h3'
 import type { ControlRouterDeps } from '../http'
+import type { LifecycleLock } from '../lifecycle'
 import { createError, defineEventHandler, readBody } from 'h3'
 import {
   BackupBusyError,
@@ -8,6 +9,7 @@ import {
   isHistoryName,
   validBackupPlan,
 } from '../backup-scheduler'
+import { withLifecycle } from '../lifecycle'
 import { isPlainObject } from '../merge'
 import { createWebdavClient as defaultCreateWebdavClient } from '../webdav'
 import {
@@ -57,13 +59,14 @@ export function registerBackupRoutes(
   deps: Pick<
     ControlRouterDeps,
     'profiles' | 'createWebdavClient' | 'backupScheduler' | 'token'
-  >,
+  > & { lifecycle?: LifecycleLock },
 ): void {
   const {
     profiles,
     createWebdavClient = defaultCreateWebdavClient,
     backupScheduler,
     token,
+    lifecycle,
   } = deps
 
   if (backupScheduler && token) {
@@ -164,47 +167,49 @@ export function registerBackupRoutes(
           typeof entry.content === 'string',
       )
 
-      let restored = 0
-      const restoredIds = new Map<string, string>()
-      const ordinary = entries.filter(
-        (profile) => profile.meta.managedBy !== 'visual-editor',
-      )
-      const managed = entries.filter(
-        (profile) => profile.meta.managedBy === 'visual-editor',
-      )
-      for (const p of [...ordinary, ...managed]) {
-        const type =
-          p.meta.type === 'merge' || p.meta.type === 'script'
-            ? p.meta.type
-            : 'local'
-        const mappedBaseId = p.meta.baseProfileId
-          ? restoredIds.get(p.meta.baseProfileId)
-          : undefined
-        // Skip orphaned visual-editor overlays whose base profile wasn't in the
-        // bundle instead of aborting mid-restore.
-        if (p.meta.managedBy === 'visual-editor' && !mappedBaseId) {
-          continue
+      return withLifecycle(lifecycle, async () => {
+        let restored = 0
+        const restoredIds = new Map<string, string>()
+        const ordinary = entries.filter(
+          (profile) => profile.meta.managedBy !== 'visual-editor',
+        )
+        const managed = entries.filter(
+          (profile) => profile.meta.managedBy === 'visual-editor',
+        )
+        for (const p of [...ordinary, ...managed]) {
+          const type =
+            p.meta.type === 'merge' || p.meta.type === 'script'
+              ? p.meta.type
+              : 'local'
+          const mappedBaseId = p.meta.baseProfileId
+            ? restoredIds.get(p.meta.baseProfileId)
+            : undefined
+          // Skip orphaned visual-editor overlays whose base profile wasn't in
+          // the bundle instead of aborting mid-restore.
+          if (p.meta.managedBy === 'visual-editor' && !mappedBaseId) {
+            continue
+          }
+          const created = await profiles.create({
+            name: p.meta.name,
+            content: p.content,
+            type,
+            ...(typeof p.meta.enabled === 'boolean'
+              ? { enabled: p.meta.enabled }
+              : {}),
+            ...(mappedBaseId ? { baseProfileId: mappedBaseId } : {}),
+            ...(p.meta.managedBy === 'visual-editor'
+              ? { managedBy: 'visual-editor' as const }
+              : {}),
+            ...(p.meta.editorStatus === 'clean' ||
+            p.meta.editorStatus === 'conflicted'
+              ? { editorStatus: p.meta.editorStatus }
+              : {}),
+          })
+          if (p.meta.id) restoredIds.set(p.meta.id, created.id)
+          restored += 1
         }
-        const created = await profiles.create({
-          name: p.meta.name,
-          content: p.content,
-          type,
-          ...(typeof p.meta.enabled === 'boolean'
-            ? { enabled: p.meta.enabled }
-            : {}),
-          ...(mappedBaseId ? { baseProfileId: mappedBaseId } : {}),
-          ...(p.meta.managedBy === 'visual-editor'
-            ? { managedBy: 'visual-editor' as const }
-            : {}),
-          ...(p.meta.editorStatus === 'clean' ||
-          p.meta.editorStatus === 'conflicted'
-            ? { editorStatus: p.meta.editorStatus }
-            : {}),
-        })
-        if (p.meta.id) restoredIds.set(p.meta.id, created.id)
-        restored += 1
-      }
-      return { ok: true, restored, uiSettings: parsed.uiSettings }
+        return { ok: true, restored, uiSettings: parsed.uiSettings }
+      })
     }),
   )
 }

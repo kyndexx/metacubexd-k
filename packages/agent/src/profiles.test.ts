@@ -1,10 +1,23 @@
 import type { ProfileStore } from './types'
-import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
+import {
+  chmodSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { beforeEach, describe, expect, it } from 'vitest'
 import { parse } from 'yaml'
-import { createProfileStore, SubscriptionFetchError } from './profiles'
+import { lifecycleForStore } from './lifecycle'
+import {
+  createProfileStore,
+  ProfileCandidateConflictError,
+  SubscriptionFetchError,
+} from './profiles'
 
 function tmpDir() {
   return mkdtempSync(join(tmpdir(), 'mcxd-profiles-'))
@@ -1031,5 +1044,256 @@ describe('createProfileStore — config sections on a remote profile', () => {
       store.setSection(remote.id, 'allow-lan', true),
     ).rejects.toThrow('conflicts')
     expect(await store.getSection(remote.id, 'allow-lan')).toBe(false)
+  })
+})
+
+describe('createProfileStore — transactional section/config activation', () => {
+  it('previews a local section without rewriting comments, and restores exact bytes on rollback', async () => {
+    const root = tmpDir()
+    const dir = join(root, 'profiles')
+    const activeConfigPath = join(root, 'active.yaml')
+    let n = 0
+    const store = createProfileStore({
+      dir,
+      activeConfigPath,
+      idGen: () => `id${++n}`,
+    })
+    const original =
+      '# keep this comment\nmode: rule\nallow-lan: false\nproxies: []\n'
+    await store.create({ name: 'local', content: original })
+    await store.create({ name: 'old', content: 'mode: direct\n' })
+    await store.setActive('id2')
+    await store.setActive('id1')
+
+    const files = () => ({
+      profile: readFileSync(join(dir, 'id1.yaml'), 'utf8'),
+      index: readFileSync(join(dir, 'index.json'), 'utf8'),
+      state: readFileSync(join(dir, 'state.json'), 'utf8'),
+      active: readFileSync(activeConfigPath, 'utf8'),
+      backup: readFileSync(`${activeConfigPath}.bak`, 'utf8'),
+    })
+    const before = files()
+    const preview = await store.previewSetSection('id1', 'rules', [
+      'MATCH,REJECT',
+    ])
+    expect(preview.content).toContain('MATCH,REJECT')
+    // Preview is read-only: comments and every file stay byte-identical.
+    expect(files()).toEqual(before)
+
+    const activation = await store.activateSectionCandidate(
+      'id1',
+      'rules',
+      ['MATCH,REJECT'],
+      preview.content,
+      preview.revision,
+    )
+    expect(readFileSync(activeConfigPath, 'utf8')).toContain('MATCH,REJECT')
+    await activation.restore()
+    expect(files()).toEqual(before)
+  })
+
+  it('refuses a section commit when the preview revision is stale', async () => {
+    const root = tmpDir()
+    const dir = join(root, 'profiles')
+    const activeConfigPath = join(root, 'active.yaml')
+    const store = createProfileStore({ dir, activeConfigPath, idGen: () => 'id1' })
+    await store.create({ name: 'local', content: 'mode: rule\n' })
+    const preview = await store.previewSetSection('id1', 'mode', 'global')
+    await store.update('id1', { name: 'renamed' })
+    await expect(
+      store.activateSectionCandidate(
+        'id1',
+        'mode',
+        'global',
+        preview.content,
+        preview.revision,
+      ),
+    ).rejects.toBeInstanceOf(ProfileCandidateConflictError)
+    expect(readFileSync(join(dir, 'id1.yaml'), 'utf8')).toBe('mode: rule\n')
+  })
+
+  it('previews a remote section without creating an overlay and restores exact metadata', async () => {
+    const root = tmpDir()
+    const dir = join(root, 'profiles')
+    const activeConfigPath = join(root, 'active.yaml')
+    const body = 'mode: rule\nallow-lan: false\nproxies: []\n'
+    let n = 0
+    const store = createProfileStore({
+      dir,
+      activeConfigPath,
+      fetch: (async () => new Response(body)) as typeof fetch,
+      idGen: () => `id${++n}`,
+    })
+    await store.importFromUrl('https://sub.example/clash', 'remote')
+    await store.importFromUrl('https://sub.example/old', 'old')
+    await store.setActive('id2')
+    await store.setActive('id1')
+    const before = {
+      profile: readFileSync(join(dir, 'id1.yaml'), 'utf8'),
+      index: readFileSync(join(dir, 'index.json'), 'utf8'),
+      state: readFileSync(join(dir, 'state.json'), 'utf8'),
+      active: readFileSync(activeConfigPath, 'utf8'),
+      backup: readFileSync(`${activeConfigPath}.bak`, 'utf8'),
+      list: await store.list(),
+      files: readdirSync(dir).sort(),
+    }
+    const preview = await store.previewSetSection('id1', 'allow-lan', true)
+    expect(preview.content).toContain('allow-lan: true')
+    expect(
+      (await store.list()).filter((m) => m.managedBy === 'visual-editor'),
+    ).toEqual([])
+    expect(readdirSync(dir).sort()).toEqual(before.files)
+    expect(readFileSync(join(dir, 'index.json'), 'utf8')).toBe(before.index)
+
+    const activation = await store.activateSectionCandidate(
+      'id1',
+      'allow-lan',
+      true,
+      preview.content,
+      preview.revision,
+    )
+    const overlay = (await store.list()).find(
+      (m) => m.managedBy === 'visual-editor',
+    )!
+    expect(readFileSync(activeConfigPath, 'utf8')).toContain('allow-lan: true')
+    await activation.restore()
+    expect(readFileSync(join(dir, 'id1.yaml'), 'utf8')).toBe(before.profile)
+    expect(readFileSync(join(dir, 'index.json'), 'utf8')).toBe(before.index)
+    expect(readFileSync(join(dir, 'state.json'), 'utf8')).toBe(before.state)
+    expect(readFileSync(activeConfigPath, 'utf8')).toBe(before.active)
+    expect(readFileSync(`${activeConfigPath}.bak`, 'utf8')).toBe(before.backup)
+    expect(await store.list()).toEqual(before.list)
+    expect(readdirSync(dir).sort()).toEqual(before.files)
+    expect(readdirSync(dir).some((name) => name.includes(overlay.id))).toBe(
+      false,
+    )
+  })
+
+  it('refuses a config commit when the base content changed since validation', async () => {
+    const root = tmpDir()
+    const dir = join(root, 'profiles')
+    const activeConfigPath = join(root, 'active.yaml')
+    const store = createProfileStore({ dir, activeConfigPath, idGen: () => 'id1' })
+    await store.create({ name: 'local', content: 'mode: rule\n' })
+    await expect(
+      store.activateConfigCandidate(
+        'id1',
+        'mode: old\n',
+        'mode: global\n',
+        'mode: global\n',
+      ),
+    ).rejects.toBeInstanceOf(ProfileCandidateConflictError)
+    expect(readFileSync(join(dir, 'id1.yaml'), 'utf8')).toBe('mode: rule\n')
+  })
+})
+
+describe('createProfileStore — private permissions', () => {
+  const posix = process.platform !== 'win32'
+
+  it.runIf(posix)(
+    'writes profiles, index, active config and backups with 0600 and a 0700 profile dir',
+    async () => {
+      const root = mkdtempSync(join(tmpdir(), 'mcxd-perm-'))
+      const sharedParent = join(root, 'shared')
+      mkdirSync(sharedParent)
+      chmodSync(sharedParent, 0o755)
+      const dir = join(root, 'profiles')
+      const activeConfigPath = join(sharedParent, 'active.yaml')
+      let n = 0
+      const store = createProfileStore({
+        dir,
+        activeConfigPath,
+        idGen: () => `id${++n}`,
+      })
+      await store.create({ name: 'a', content: 'password: hunter2\n' })
+      await store.create({ name: 'b', content: 'mode: global\n' })
+      await store.setActive('id1')
+      await store.setActive('id2')
+      expect(statSync(dir).mode & 0o777).toBe(0o700)
+      expect(statSync(join(dir, 'id1.yaml')).mode & 0o777).toBe(0o600)
+      expect(statSync(join(dir, 'index.json')).mode & 0o777).toBe(0o600)
+      expect(statSync(join(dir, 'state.json')).mode & 0o777).toBe(0o600)
+      expect(statSync(activeConfigPath).mode & 0o777).toBe(0o600)
+      expect(statSync(`${activeConfigPath}.bak`).mode & 0o777).toBe(0o600)
+      // Existing shared parent directory permissions are left untouched.
+      expect(statSync(sharedParent).mode & 0o777).toBe(0o755)
+
+      await store.resetActive()
+      expect(statSync(activeConfigPath).mode & 0o777).toBe(0o600)
+      expect(statSync(`${activeConfigPath}.bak`).mode & 0o777).toBe(0o600)
+      expect(readFileSync(activeConfigPath, 'utf8')).toBe('')
+      expect(await store.getActiveId()).toBeUndefined()
+    },
+  )
+})
+
+describe('createProfileStore — lifecycle lock around refresh writes', () => {
+  it('runs subscription fetch outside the shared lock and queues the write behind it', async () => {
+    const root = tmpDir()
+    const dir = join(root, 'profiles')
+    const activeConfigPath = join(root, 'active.yaml')
+    let body = 'mode: old\n'
+    let fetchStarted = false
+    const store = createProfileStore({
+      dir,
+      activeConfigPath,
+      lifecycleLock: true,
+      fetch: (async () => {
+        fetchStarted = true
+        return new Response(body)
+      }) as typeof fetch,
+    })
+    const remote = await store.importFromUrl(
+      'https://sub.example/clash',
+      'remote',
+    )
+    fetchStarted = false
+    body = 'mode: new\n'
+
+    const lock = lifecycleForStore(store)!
+    expect(lock).toBeDefined()
+    let releaseHold!: () => void
+    let markHeld!: () => void
+    const holdGate = new Promise<void>((resolve) => {
+      releaseHold = resolve
+    })
+    const holdStarted = new Promise<void>((resolve) => {
+      markHeld = resolve
+    })
+    const held = lock.run(async () => {
+      markHeld()
+      await holdGate
+    })
+    await holdStarted
+    const refreshing = store.refresh(remote.id)
+    const deadline = Date.now() + 2000
+    while (!fetchStarted && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 5))
+    }
+    expect(fetchStarted).toBe(true)
+    await new Promise((resolve) => setTimeout(resolve, 10))
+    // Fetch completed outside the lock, but the profile/index write waits.
+    expect(await store.read(remote.id)).toBe('mode: old\n')
+    releaseHold()
+    await held
+    await refreshing
+    expect(await store.read(remote.id)).toBe('mode: new\n')
+  })
+})
+
+describe('createProfileStore — opt-in lifecycle lock', () => {
+  it('binds the transaction lock only when explicitly enabled', () => {
+    const root = tmpDir()
+    const defaultStore = createProfileStore({
+      dir: join(root, 'default'),
+      activeConfigPath: join(root, 'active-default.yaml'),
+    })
+    const lockedStore = createProfileStore({
+      dir: join(root, 'locked'),
+      activeConfigPath: join(root, 'active-locked.yaml'),
+      lifecycleLock: true,
+    })
+    expect(lifecycleForStore(defaultStore)).toBeUndefined()
+    expect(lifecycleForStore(lockedStore)).toBeDefined()
   })
 })

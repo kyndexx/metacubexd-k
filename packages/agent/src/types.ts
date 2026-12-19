@@ -1,3 +1,14 @@
+export type KernelKind = 'mihomo' | 'concord'
+
+export interface ActiveRollback {
+  restore: () => Promise<void>
+}
+
+export interface SectionPreview {
+  content: string
+  revision: string
+}
+
 export type KernelStatus =
   'stopped' | 'starting' | 'running' | 'stopping' | 'errored'
 
@@ -13,8 +24,11 @@ export interface KernelState {
 }
 
 export interface SupervisorOptions {
-  binaryPath: string // resolved mihomo (.exe on win)
-  homeDir: string // mihomo -d working dir (writable)
+  binaryPath: string // resolved mihomo/concord (.exe on win)
+  // CLI contract to speak. Defaults to 'mihomo' so existing desktop callers
+  // keep their behavior; the server opts into 'concord' explicitly.
+  kernel?: KernelKind
+  homeDir: string // kernel home dir (mihomo -d / concord -d, writable)
   activeConfigPath: string // mihomo -f target (managed by ProfileStore)
   startTimeoutMs?: number // default 10_000
   stopTimeoutMs?: number // default 5_000
@@ -167,11 +181,53 @@ export interface ProfileStore {
   // Commit previously validated content only if the same profile is still
   // active and its composition has not changed while validation was running.
   setActiveIfCurrent: (id: string, validatedContent: string) => Promise<boolean>
+  // Write validated content only if the profile still composes to it; returns
+  // an exact active/.bak/state rollback token, or null on concurrent change.
+  activateCandidate: (
+    id: string,
+    validatedContent: string,
+  ) => Promise<ActiveRollback | null>
+  // Same as activateCandidate, additionally requiring `id` to still be active.
+  activateIfCurrentCandidate: (
+    id: string,
+    validatedContent: string,
+  ) => Promise<ActiveRollback | null>
+  // Commit a config edit against the expected previous base content and the
+  // validated composed candidate; rolls back profile/active files on failure.
+  activateConfigCandidate: (
+    id: string,
+    expectedBaseContent: string,
+    content: string,
+    validatedContent: string,
+  ) => Promise<ActiveRollback>
+  // Preview a section edit without touching disk; revision identifies the
+  // profile/overlay files the preview was computed from.
+  previewSetSection: (
+    id: string,
+    key: string,
+    value: unknown,
+  ) => Promise<SectionPreview>
+  // Re-check the preview revision, apply the section change, verify the
+  // composed candidate, write active config, and return an exact restore token.
+  activateSectionCandidate: (
+    id: string,
+    key: string,
+    value: unknown,
+    validatedContent: string,
+    revision: string,
+  ) => Promise<ActiveRollback>
+  // Snapshot the profile's base/overlay/index plus active/.bak/state so a
+  // failed editor/transaction can restore exact bytes and metadata.
+  createRollbackPoint: (id: string) => Promise<() => Promise<void>>
   // Compose a base with its enabled merge/script layers. Overrides are used by
   // the visual editor to preview without mutating disk.
   compose: (
     id: string,
-    overrides?: { profileContent?: string; managedOverlayContent?: string },
+    overrides?: {
+      profileContent?: string
+      managedOverlayContent?: string
+      omitManagedOverlay?: boolean
+    },
   ) => Promise<{ content: string; composition: ProfileMeta[] }>
   // Restore the last-known-good active config (activeConfigPath.bak written by
   // the previous setActive). Returns false when no backup exists (#2109).

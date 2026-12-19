@@ -1,11 +1,33 @@
 import type { SupervisorOptions } from './types'
 import { Buffer } from 'node:buffer'
 import { EventEmitter } from 'node:events'
-import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
+import {
+  mkdtempSync,
+  readFileSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
-import { describe, expect, it, vi } from 'vitest'
+import { join, resolve } from 'node:path'
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
 import { createSupervisor } from './supervisor'
+
+// Keep POSIX signal assertions deterministic on Windows hosts too: without an
+// injected platform the win32 path invokes the real tree-kill helper on the
+// fake PID. The explicit win32 test below still covers that branch.
+const HOST_PLATFORM = process.platform
+beforeAll(() => {
+  Object.defineProperty(process, 'platform', {
+    value: 'linux',
+    configurable: true,
+  })
+})
+afterAll(() => {
+  Object.defineProperty(process, 'platform', {
+    value: HOST_PLATFORM,
+    configurable: true,
+  })
+})
 
 // Minimal ChildProcess double: stdout/stderr emitters + kill spy + emit-exit helper.
 class FakeProc extends EventEmitter {
@@ -950,5 +972,188 @@ describe('createSupervisor — crash auto-restart watchdog', () => {
     proc.emitExit(null, 'SIGKILL')
     expect(sup.getState().status).toBe('errored')
     await sup.dispose()
+  })
+})
+
+describe('createSupervisor — Concord CLI contract', () => {
+  function concordOpts() {
+    return {
+      ...baseOpts(),
+      kernel: 'concord' as const,
+      binaryPath: '/usr/local/bin/concord',
+    }
+  }
+
+  function ready200() {
+    return (async () =>
+      new Response(JSON.stringify({ version: '0.9.6' }), {
+        status: 200,
+      })) as unknown as typeof fetch
+  }
+
+  it('starts with `run -d HOME -c FILE` and becomes ready on /version', async () => {
+    const opts = concordOpts()
+    const proc = new FakeProc()
+    const spawn = vi.fn(() => proc)
+    const sup = createSupervisor(opts, {
+      spawn: spawn as never,
+      fetch: ready200(),
+    })
+    const st = await sup.start()
+    const [bin, args, spawnOpts] = (
+      spawn.mock.calls as unknown as [string, string[], object?][]
+    )[0]!
+    expect(bin).toBe('/usr/local/bin/concord')
+    expect(args).toEqual([
+      'run',
+      '-d',
+      opts.homeDir,
+      '-c',
+      opts.activeConfigPath,
+    ])
+    expect(spawnOpts).toBeUndefined()
+    expect(st.status).toBe('running')
+    expect(st.version).toBe('0.9.6')
+    await sup.dispose()
+  })
+
+  it('validates with absolute config path and HOME as cwd', async () => {
+    const opts = concordOpts()
+    const proc = new FakeProc()
+    const spawn = vi.fn(() => proc)
+    const sup = createSupervisor(opts, {
+      spawn: spawn as never,
+      fetch: ready200(),
+    })
+    const result = sup.validate('candidate.yaml')
+    const [bin, args, spawnOpts] = (
+      spawn.mock.calls as unknown as [string, string[], { cwd?: string }?][]
+    )[0]!
+    expect(bin).toBe('/usr/local/bin/concord')
+    expect(args).toEqual([
+      '-t',
+      '-c',
+      resolve(opts.homeDir, 'candidate.yaml'),
+    ])
+    expect(spawnOpts).toEqual({ cwd: resolve(opts.homeDir) })
+    proc.stdout.emit(
+      'data',
+      Buffer.from(JSON.stringify({ warnings: [] })),
+    )
+    proc.emitExit(0, null)
+    await expect(result).resolves.toEqual({ valid: true, message: '' })
+  })
+
+  it('rejects exit 0 with a dangerous warning and hides warning text', async () => {
+    const opts = concordOpts()
+    const proc = new FakeProc()
+    const sup = createSupervisor(opts, {
+      spawn: (() => proc) as never,
+      fetch: ready200(),
+    })
+    const result = sup.validate(opts.activeConfigPath)
+    proc.stdout.emit(
+      'data',
+      Buffer.from(
+        JSON.stringify({
+          warnings: [
+            {
+              level: 'warning',
+              code: 'proxy_quarantined',
+              path: 'proxies[0]',
+              message: 'hunter2 secret',
+            },
+          ],
+        }),
+      ),
+    )
+    proc.emitExit(0, null)
+    const r = await result
+    expect(r.valid).toBe(false)
+    expect(r.message).toContain('proxy_quarantined')
+    expect(r.message).not.toContain('hunter2')
+  })
+
+  it('starts Concord with an empty recovered config by injecting only the managed header', async () => {
+    const opts = concordOpts()
+    writeFileSync(opts.activeConfigPath, '')
+    const proc = new FakeProc()
+    const sup = createSupervisor(opts, {
+      spawn: (() => proc) as never,
+      fetch: ready200(),
+    })
+    const st = await sup.start()
+    expect(st.status).toBe('running')
+    const written = readFileSync(opts.activeConfigPath, 'utf8')
+    expect(written).toContain('external-controller: 127.0.0.1:9090')
+    expect(written).toContain(`secret: ${sup.getState().secret}`)
+    expect(written).not.toContain('proxies:')
+    await sup.dispose()
+  })
+
+  it.runIf(HOST_PLATFORM !== 'win32')(
+    'writes the injected active config with 0600 permissions',
+    async () => {
+      const opts = concordOpts()
+      const proc = new FakeProc()
+      const sup = createSupervisor(opts, {
+        spawn: (() => proc) as never,
+        fetch: ready200(),
+      })
+      await sup.start()
+      expect(statSync(opts.activeConfigPath).mode & 0o777).toBe(0o600)
+      await sup.dispose()
+    },
+  )
+
+  it('rejects non-zero exit, malformed JSON, and spawn errors', async () => {
+    const opts = concordOpts()
+
+    const p1 = new FakeProc()
+    const s1 = createSupervisor(opts, {
+      spawn: (() => p1) as never,
+      fetch: ready200(),
+    })
+    const r1 = s1.validate(opts.activeConfigPath)
+    p1.stdout.emit(
+      'data',
+      Buffer.from(JSON.stringify({ error: 'parse error near line 3' })),
+    )
+    p1.emitExit(1, null)
+    await expect(r1).resolves.toEqual({
+      valid: false,
+      message: 'concord validation rejected the profile',
+    })
+
+    const p2 = new FakeProc()
+    const s2 = createSupervisor(opts, {
+      spawn: (() => p2) as never,
+      fetch: ready200(),
+    })
+    const r2 = s2.validate(opts.activeConfigPath)
+    p2.stdout.emit('data', Buffer.from('not-json'))
+    p2.emitExit(0, null)
+    const v2 = await r2
+    expect(v2.valid).toBe(false)
+    expect(v2.message).toContain('invalid JSON')
+
+    const p3 = new FakeProc()
+    p3.pid = undefined as unknown as number
+    const s3 = createSupervisor(opts, {
+      spawn: (() => p3) as never,
+      fetch: ready200(),
+    })
+    const r3 = s3.validate(opts.activeConfigPath)
+    p3.emit(
+      'error',
+      Object.assign(
+        new Error('spawn /secret/hunter2 Authorization: Bearer abc'),
+        { code: 'ENOENT' },
+      ),
+    )
+    await expect(r3).resolves.toEqual({
+      valid: false,
+      message: 'concord validation failed to start (ENOENT)',
+    })
   })
 })

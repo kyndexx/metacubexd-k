@@ -1,5 +1,6 @@
 import type { Router } from 'h3'
 import type { ControlRouterDeps } from '../http'
+import type { LifecycleLock } from '../lifecycle'
 import type { KernelState } from '../types'
 import {
   createError,
@@ -8,6 +9,11 @@ import {
   readBody,
   sendNoContent,
 } from 'h3'
+import {
+  restartChecked,
+  runRollbackSteps,
+  withLifecycle,
+} from '../lifecycle'
 import { isPlainObject } from '../merge'
 import { validateCandidateYaml } from '../validate-candidate'
 import {
@@ -16,8 +22,10 @@ import {
   optionalBooleanField,
   optionalNumberField,
   optionalStringField,
+  profileChangedError,
   readObjectBody,
   requireStringField,
+  restartActivatedConfig,
   withControlErrors,
 } from './helpers'
 
@@ -27,29 +35,44 @@ export function registerProfileRoutes(
   router: Router,
   deps: Pick<
     ControlRouterDeps,
-    'supervisor' | 'profiles' | 'homeDir' | 'activeConfigPath'
-  >,
+    'supervisor' | 'profiles' | 'homeDir'
+  > & { lifecycle?: LifecycleLock },
 ): void {
-  const { supervisor, profiles, homeDir, activeConfigPath } = deps
+  const { supervisor, profiles, homeDir, lifecycle } = deps
 
-  // Validate a freshly composed Active Config BEFORE restarting, so an invalid
-  // candidate cannot replace the running config and brick the kernel across
-  // restarts (#2109).
+  // Validate a freshly composed candidate BEFORE touching the active config,
+  // then commit the same validated candidate under the lifecycle lock. A
+  // failed start restores the exact prior active/.bak/state before restarting.
   async function safeActivate(id: string): Promise<KernelState> {
-    const previousActiveId = await profiles.getActiveId()
-    await withControlErrors(() => profiles.setActive(id))
-    const validation = await supervisor.validate(activeConfigPath)
-    if (validation.valid) return supervisor.restart()
-    if (previousActiveId && previousActiveId !== id) {
-      await profiles.setActive(previousActiveId).catch(() => {})
-    } else {
-      await profiles.rollback().catch(() => {})
-    }
-    throw createError({
-      statusCode: 400,
-      statusMessage: 'profile validation failed',
-      data: { error: validation.message },
-    })
+    return withControlErrors(() =>
+      withLifecycle(lifecycle, async () => {
+        const composed = await profiles.compose(id)
+        const validation = await validateCandidateYaml(
+          homeDir,
+          supervisor,
+          composed.content,
+          `.activate-${id}-`,
+        )
+        if (!validation.valid) {
+          throw createError({
+            statusCode: 400,
+            statusMessage: 'profile validation failed',
+            data: { error: validation.message },
+          })
+        }
+        const activation = await profiles.activateCandidate(
+          id,
+          composed.content,
+        )
+        if (!activation) throw profileChangedError()
+        return restartActivatedConfig(supervisor, () =>
+          runRollbackSteps([
+            activation.restore,
+            () => restartChecked(supervisor),
+          ]),
+        )
+      }),
+    )
   }
 
   router.get(
@@ -82,11 +105,13 @@ export function registerProfileRoutes(
       // Pick only caller-editable fields so HTTP callers cannot inject internal
       // visual-editor metadata (managedBy / baseProfileId / editorStatus).
       return withControlErrors(() =>
-        profiles.create({
-          name,
-          ...(content !== undefined ? { content } : {}),
-          ...(type !== undefined ? { type } : {}),
-        }),
+        withLifecycle(lifecycle, () =>
+          profiles.create({
+            name,
+            ...(content !== undefined ? { content } : {}),
+            ...(type !== undefined ? { type } : {}),
+          }),
+        ),
       )
     }),
   )
@@ -115,23 +140,25 @@ export function registerProfileRoutes(
       const enabled = optionalBooleanField(body, 'enabled')
       const updateInterval = optionalNumberField(body, 'updateInterval')
 
-      return withControlErrors(async () => {
-        const meta = (await profiles.list()).find((item) => item.id === id)
-        if (meta?.managedBy === 'visual-editor') {
-          throw createError({
-            statusCode: 403,
-            statusMessage: 'managed visual editor overlays are read-only',
+      return withControlErrors(() =>
+        withLifecycle(lifecycle, async () => {
+          const meta = (await profiles.list()).find((item) => item.id === id)
+          if (meta?.managedBy === 'visual-editor') {
+            throw createError({
+              statusCode: 403,
+              statusMessage: 'managed visual editor overlays are read-only',
+            })
+          }
+          // Pick only caller-editable fields so HTTP callers cannot overwrite
+          // derived editorStatus metadata.
+          return profiles.update(id, {
+            ...(name !== undefined ? { name } : {}),
+            ...(content !== undefined ? { content } : {}),
+            ...(enabled !== undefined ? { enabled } : {}),
+            ...(updateInterval !== undefined ? { updateInterval } : {}),
           })
-        }
-        // Pick only caller-editable fields so HTTP callers cannot overwrite
-        // derived editorStatus metadata.
-        return profiles.update(id, {
-          ...(name !== undefined ? { name } : {}),
-          ...(content !== undefined ? { content } : {}),
-          ...(enabled !== undefined ? { enabled } : {}),
-          ...(updateInterval !== undefined ? { updateInterval } : {}),
-        })
-      })
+        }),
+      )
     }),
   )
 
@@ -139,7 +166,9 @@ export function registerProfileRoutes(
     `${CONTROL_PREFIX}/profiles/:id`,
     defineEventHandler(async (event) => {
       const id = getRouterParam(event, 'id')!
-      await withControlErrors(() => profiles.delete(id))
+      await withControlErrors(() =>
+        withLifecycle(lifecycle, () => profiles.delete(id)),
+      )
       return sendNoContent(event)
     }),
   )
@@ -153,7 +182,9 @@ export function registerProfileRoutes(
         isPlainObject(raw) && typeof raw.name === 'string'
           ? raw.name
           : undefined
-      return withControlErrors(() => profiles.duplicate(id, name))
+      return withControlErrors(() =>
+        withLifecycle(lifecycle, () => profiles.duplicate(id, name)),
+      )
     }),
   )
 
