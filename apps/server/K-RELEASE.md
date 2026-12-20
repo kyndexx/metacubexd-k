@@ -29,21 +29,21 @@
 长期来源锁定为公开 GitHub Release 资产（不使用 `latest`，不接收自定义 URL）：
 
 - 仓库：`kyndexx/concord-k`
-- Release 标签：`v0.1.0-k.1`
+- Release 标签：`v0.1.0-k.1`（首个内核预留标签，**尚未发布**；当前无远端 K 标签）
 - 资产 URL：`https://github.com/kyndexx/concord-k/releases/download/v0.1.0-k.1/concord-k-linux-amd64.tar.gz`
 - 文件：`concord-k-linux-amd64.tar.gz`
-- 原 SHA256：`95b9a65952d95517c38540d617cfc9eae0ea9205aacd3ccc0c5599b72b3ef107`
-- 源提交（`source.txt`）：`5f764b69701cf2b52576069a195bd39a7574084f`
+- SHA256：`8be507018e386219ff0bde986b79c976c98f49c9981e43eec533944b0c596e83`
+- 源提交（`source.txt`）：`3d34a914d87b01bd1c5819ba4c53690285be08a7`
 - 目标：`x86_64-unknown-linux-gnu`，`dist.json` 版本 `0.1.0`
-- `dist.json` 内核/库摘要：`concord` = `c1535900cbb8ec03d1e2a293b3aabb6dd5b141dd06ba6e620171c1fdeb093ea2`，
+- `dist.json` 内核/库摘要：`concord` = `14b8d4ad6ef3e00c0d9630eabb221271b89a66ea6f0ef93e9226b522ed600b65`，
   `libconcord_tsnet.so` = `12db1ff9ded1e984d30d0d8041505ca325bb316397aaefa62d43eaddd9c5c898`（pinned）
 
-现有 Actions 临时产物锁 `apps/server/concord-k.lock`（`artifact_id`
-`17300416683`、同提交、同 SHA256）保持不变，`k-stage-concord.mjs` 和
-`Dockerfile` 仍按该锁校验；`k-release-source.mjs` 会交叉核对 Release 固定值
-与 `concord-k.lock` 一致。Docker 构建自身仍重新校验 tar.gz SHA256、
-`source.txt`、`dist.json`、扁平归档布局和 x86_64 ELF，只提取 `concord` 与
-`libconcord_tsnet.so`，运行时不下载内核。
+Actions 临时产物锁 `apps/server/concord-k.lock` 已同步更新（`artifact_id`
+`17348775555`、同提交、同 SHA256；对应 GitHub Actions 运行 `50582460231`），
+`k-stage-concord.mjs` 和 `Dockerfile` 仍按该锁校验；`k-release-source.mjs`
+会交叉核对 Release 固定值与 `concord-k.lock` 一致。Docker 构建自身仍重新校验
+tar.gz SHA256、`source.txt`、`dist.json`、扁平归档布局和 x86_64 ELF，只提取
+`concord` 与 `libconcord_tsnet.so`，运行时不下载内核。
 
 命令（默认无参数为只读 dry-run；不读取令牌，不写文件）：
 
@@ -151,8 +151,8 @@ node apps/server/scripts/k-ghcr-release.mjs --promote-stable --digest sha256:<co
   不得声称镜像已签名或已通过签名验证。未来若启用签名，须独立审批，并在
   stable 晋级前同时验证摘要与签名；本工具不会自动签名。
 - 来源链：内核来自上述锁定 Release（固定 URL、提交、SHA256、双文件摘要），
-  `concord-k.lock` 保持原 artifact 锁一致，Dockerfile 内重新校验并只内置
-  `concord` + `libconcord_tsnet.so`；镜像从仓库源码构建，构建后隔离验收，
+  `concord-k.lock` 与同提交、同 SHA256 的 Actions artifact 锁一致，Dockerfile 内
+  重新校验并只内置 `concord` + `libconcord_tsnet.so`；镜像从仓库源码构建，构建后隔离验收，
   晋级时校验本地镜像 ID 一致、远端固定版标签 K 历史、固定版标签未占用，
   推送后核对固定版本/`edge`/push 报告 digest 一致，stable 仅按已确认 digest
   并使用 `--prefer-index=false` 移动且创建后严格复核 digest。
