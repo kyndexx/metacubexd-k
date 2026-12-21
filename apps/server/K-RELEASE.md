@@ -32,14 +32,14 @@
 - Release 标签：`v0.1.0-k.1`（首个内核预留标签，**尚未发布**；当前无远端 K 标签）
 - 资产 URL：`https://github.com/kyndexx/concord-k/releases/download/v0.1.0-k.1/concord-k-linux-amd64.tar.gz`
 - 文件：`concord-k-linux-amd64.tar.gz`
-- SHA256：`8be507018e386219ff0bde986b79c976c98f49c9981e43eec533944b0c596e83`
-- 源提交（`source.txt`）：`3d34a914d87b01bd1c5819ba4c53690285be08a7`
+- SHA256：`cf96352860999c580aae18fa957d29562ca8946b7f1232b817e6be689ba113c9`
+- 源提交（`source.txt`）：`ba6ca7b367bd0111dd4ca96b49109639002e6467`
 - 目标：`x86_64-unknown-linux-gnu`，`dist.json` 版本 `0.1.0`
-- `dist.json` 内核/库摘要：`concord` = `14b8d4ad6ef3e00c0d9630eabb221271b89a66ea6f0ef93e9226b522ed600b65`，
+- `dist.json` 内核/库摘要：`concord` = `83dc42487130c19f1efd9ab8b6ba34ad769dd16e253f04b7142a65ce6bf69de0`，
   `libconcord_tsnet.so` = `12db1ff9ded1e984d30d0d8041505ca325bb316397aaefa62d43eaddd9c5c898`（pinned）
 
 Actions 临时产物锁 `apps/server/concord-k.lock` 已同步更新（`artifact_id`
-`17348775555`、同提交、同 SHA256；对应 GitHub Actions 运行 `50582460231`），
+`17411703741`、同提交、同 SHA256；对应 GitHub Actions 运行 `50738798244`），
 `k-stage-concord.mjs` 和 `Dockerfile` 仍按该锁校验；`k-release-source.mjs`
 会交叉核对 Release 固定值与 `concord-k.lock` 一致。Docker 构建自身仍重新校验
 tar.gz SHA256、`source.txt`、`dist.json`、扁平归档布局和 x86_64 ELF，只提取
