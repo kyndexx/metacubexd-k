@@ -1,0 +1,535 @@
+name: k-publish
+
+# Manual-only GHCR release for kyndexx/metacubexd-k on k/stable.
+# Never triggers on push/schedule. Publishes only the fixed version tag and edge
+# via k-ghcr-release.mjs; never touches stable/latest and never creates git tags
+# or GitHub Releases. Requires default branch k/stable for UI workflow_dispatch.
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Fixed version tag v<upstream>-k.<N> (must match apps/server/compose.k.yaml image tag, e.g. v1.280.2-k.1)'
+        required: true
+        type: string
+        default: 'v1.280.2-k.1'
+      sha:
+        description: 'Confirmation: full 40-char lowercase commit SHA on k/stable (must equal dispatch HEAD and a green k-server push CI run)'
+        required: true
+        type: string
+
+permissions: {}
+
+concurrency:
+  group: k-publish-ghcr
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    if: github.repository == 'kyndexx/metacubexd-k' && github.ref == 'refs/heads/k/stable'
+    permissions:
+      actions: read
+      contents: read
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Guard repository, ref, explicit version and SHA confirmation
+        env:
+          EXPECTED_VERSION: ${{ inputs.version }}
+          EXPECTED_SHA: ${{ inputs.sha }}
+        run: |
+          set -euo pipefail
+          test "$GITHUB_EVENT_NAME" = "workflow_dispatch"
+          test "$GITHUB_REPOSITORY" = "kyndexx/metacubexd-k"
+          test "$GITHUB_REF" = "refs/heads/k/stable"
+          test "$GITHUB_REF_NAME" = "k/stable"
+          if ! printf '%s' "$EXPECTED_SHA" | grep -Eq '^[0-9a-f]{40}$'; then
+            echo "sha input must be a lowercase 40-char commit SHA" >&2
+            exit 1
+          fi
+          if ! printf '%s' "$EXPECTED_VERSION" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z][0-9A-Za-z.-]*)?-k\.[1-9][0-9]*$'; then
+            echo "version must be v<upstream>-k.<positive N> (never latest/edge/stable)" >&2
+            exit 1
+          fi
+          head_sha="$(git rev-parse HEAD)"
+          if [ "$head_sha" != "$EXPECTED_SHA" ] || [ "$head_sha" != "$GITHUB_SHA" ]; then
+            echo "checked-out HEAD ($head_sha), github.sha ($GITHUB_SHA) and confirmed sha ($EXPECTED_SHA) must all match" >&2
+            exit 1
+          fi
+          node -e 'const m = Number(process.versions.node.split(".")[0]); if (!Number.isInteger(m) || m < 20) { console.error("Node.js >= 20 is required on runner"); process.exit(1) }'
+
+      - name: Offline static checks
+        run: |
+          set -euo pipefail
+          bash apps/server/scripts/k-static-check.sh
+
+      - name: Verify same-SHA k-server push CI succeeded
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EXPECTED_SHA: ${{ inputs.sha }}
+        run: |
+          set -euo pipefail
+          node <<'NODE'
+          const { execFileSync } = require('node:child_process')
+          const repo = 'kyndexx/metacubexd-k'
+          const sha = process.env.EXPECTED_SHA || ''
+          const ghToken = process.env.GH_TOKEN || ''
+          if (!ghToken || !/^[0-9a-f]{40}$/.test(sha)) {
+            console.error('missing token or invalid expected sha')
+            process.exit(1)
+          }
+          const gh = (args) =>
+            JSON.parse(
+              execFileSync('gh', args, {
+                encoding: 'utf8',
+                env: { ...process.env, GH_TOKEN: ghToken, GH_HOST: 'github.com' },
+                stdio: ['ignore', 'pipe', 'pipe'],
+              }),
+            )
+          const wf = gh(['api', `repos/${repo}/actions/workflows/k-server.yml`])
+          if (!wf || !Number.isSafeInteger(wf.id) || wf.id <= 0) {
+            console.error('cannot resolve k-server.yml workflow id')
+            process.exit(1)
+          }
+          const data = gh([
+            'api',
+            `repos/${repo}/actions/workflows/${wf.id}/runs?event=push&branch=k%2Fstable&head_sha=${sha}&per_page=100`,
+          ])
+          const runs = Array.isArray(data?.workflow_runs) ? data.workflow_runs : []
+          const ok = runs.filter((run) => {
+            const path = String(run?.path || '').split('@')[0]
+            const repoFull = run?.head_repository?.full_name ?? run?.repository?.full_name
+            return (
+              run.workflow_id === wf.id &&
+              path === '.github/workflows/k-server.yml' &&
+              run.event === 'push' &&
+              run.head_branch === 'k/stable' &&
+              run.head_sha === sha &&
+              run.status === 'completed' &&
+              run.conclusion === 'success' &&
+              repoFull === repo
+            )
+          })
+          if (ok.length === 0) {
+            console.error(`no successful k-server push CI run found for ${repo}@${sha} (event=push, branch=k/stable)`)
+            process.exit(1)
+          }
+          for (const run of ok) {
+            console.log(`verified k-server push CI run id=${run.id} sha=${run.head_sha} conclusion=${run.conclusion} url=${run.html_url}`)
+          }
+          NODE
+
+      # Same kernel source policy as k-server.yml: pinned public Release asset
+      # verified by SHA256/commit/lock. ONLY a true unpublished Release (HTTP 404
+      # at the fixed URL, script exit 44) may fall back to the locked Actions
+      # artifact read using ONLY built-in github.token in this step. Any HTTP 200
+      # bad SHA/content or other error hard-fails without fallback. No PAT.
+      - name: Stage kernel from pinned public Release
+        id: kernel-release
+        run: |
+          set +e
+          node apps/server/scripts/k-release-source.mjs --fetch --out .cache/concord-k
+          rc=$?
+          set -e
+          if [ "$rc" -eq 0 ]; then
+            echo "published=true" >> "$GITHUB_OUTPUT"
+          elif [ "$rc" -eq 44 ]; then
+            echo "published=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "Release fetch/verification failed with exit $rc; refusing fallback" >&2
+            exit "$rc"
+          fi
+
+      - name: Fallback to locked Actions artifact (Release unpublished HTTP 404 only)
+        if: steps.kernel-release.outputs.published == 'false'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          node apps/server/scripts/k-stage-concord.mjs --lock apps/server/concord-k.lock --out .cache/concord-k
+
+      - name: Offline reverify staged kernel against Release pin
+        run: |
+          set -euo pipefail
+          node apps/server/scripts/k-release-source.mjs --archive .cache/concord-k/concord-k-linux-amd64.tar.gz
+
+      - name: Offline release tooling self-test (synthetic docker/git, no push)
+        run: |
+          set -euo pipefail
+          node apps/server/scripts/k-release-check.mjs --archive .cache/concord-k/concord-k-linux-amd64.tar.gz
+
+      - name: Verify compose.k.yaml with synthetic secrets (no login or run)
+        env:
+          CONTROL_TOKEN: k-ci-synthetic-control-token-not-a-secret
+          CLASH_SECRET: k-ci-synthetic-clash-secret-not-a-secret
+          EXPECTED_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          node <<'NODE'
+          const { execFileSync, spawnSync } = require('node:child_process')
+          const file = 'apps/server/compose.k.yaml'
+          const raw = execFileSync('docker', ['compose', '-f', file, 'config', '--format', 'json'], {
+            encoding: 'utf8',
+            env: process.env,
+          })
+          const doc = JSON.parse(raw)
+          const fail = (msg) => { console.error(`compose check failed: ${msg}`); process.exit(1) }
+          const check = (cond, msg) => { if (!cond) fail(msg) }
+          check(doc.name === 'metacubexd-k', `project name is ${doc.name}`)
+          const svc = doc.services?.['metacubexd-k']
+          check(svc, 'missing service metacubexd-k')
+          check(Object.keys(doc.services).length === 1, 'unexpected extra services')
+          const expectedImage = `ghcr.io/kyndexx/metacubexd-k:${process.env.EXPECTED_VERSION}`
+          check(svc.image === expectedImage, `image ${svc.image} != ${expectedImage}`)
+          check(!String(svc.image).endsWith(':latest') && !String(svc.image).endsWith(':edge'), 'mutable/latest tag in compose')
+          check(svc.platform === 'linux/amd64', `platform is ${svc.platform}`)
+          check(!svc.network_mode, `network_mode must be unset (got ${svc.network_mode})`)
+          check(!svc.privileged, 'privileged must not be enabled')
+          check(!svc.cap_add || svc.cap_add.length === 0, 'cap_add must be empty')
+          check(!svc.devices || svc.devices.length === 0, 'devices must be empty')
+          const gotPorts = (svc.ports || []).map(
+            (p) => `${p.host_ip}:${p.published}:${p.target}/${p.protocol}`,
+          ).sort()
+          const wantPorts = [
+            '127.0.0.1:17890:7890/tcp',
+            '127.0.0.1:17890:7890/udp',
+            '127.0.0.1:18080:8080/tcp',
+            '127.0.0.1:18080:8080/udp',
+            '127.0.0.1:19090:9090/tcp',
+            '127.0.0.1:19090:9090/udp',
+          ].sort()
+          check(JSON.stringify(gotPorts) === JSON.stringify(wantPorts), `ports mismatch: ${JSON.stringify(gotPorts)}`)
+          const env = svc.environment || {}
+          check(env.CONTROL_TOKEN === process.env.CONTROL_TOKEN, 'CONTROL_TOKEN not wired from environment')
+          check(env.CLASH_SECRET === process.env.CLASH_SECRET, 'CLASH_SECRET not wired from environment')
+          check(env.CONTROL_TOKEN !== env.CLASH_SECRET, 'synthetic tokens collided')
+          check(String(env.CONTROL_PORT) === '8080', 'CONTROL_PORT mismatch')
+          check(String(env.CLASH_API_PORT) === '9090', 'CLASH_API_PORT mismatch')
+          check(String(env.MIXED_PORT) === '7890', 'MIXED_PORT mismatch')
+          check(String(env.DATA_DIR) === '/data', 'DATA_DIR mismatch')
+          check(!('MIHOMO_BIN' in env), 'MIHOMO_BIN must not be set')
+          check(!('GITHUB_TOKEN' in env), 'GITHUB_TOKEN must not be set')
+          check(!('HOST' in env) && !('NITRO_HOST' in env), 'HOST/NITRO_HOST must not be set')
+          check(svc.stop_grace_period === 30000000000 || svc.stop_grace_period === '30s', `stop_grace_period must be 30s (got ${svc.stop_grace_period})`)
+          check(
+            Array.isArray(svc.healthcheck?.test) &&
+              svc.healthcheck.test.join(' ').includes('/api/control/health'),
+            'healthcheck must probe /api/control/health',
+          )
+          const dataVol = (svc.volumes || []).find((v) => v.target === '/data')
+          check(dataVol && dataVol.type === 'volume' && dataVol.source === 'metacubexd-k-data', 'independent named volume missing')
+          check(doc.volumes?.['metacubexd-k-data']?.name === 'metacubexd-k-data', 'named volume name must be metacubexd-k-data')
+
+          for (const mode of ['unset', 'empty-control', 'empty-clash']) {
+            const clean = { ...process.env }
+            delete clean.CONTROL_TOKEN
+            delete clean.CLASH_SECRET
+            if (mode === 'empty-control') clean.CONTROL_TOKEN = ''
+            if (mode === 'empty-clash') clean.CLASH_SECRET = ''
+            const res = spawnSync('docker', ['compose', '-f', file, 'config', '--quiet'], {
+              env: clean,
+              encoding: 'utf8',
+            })
+            check(res.status !== 0, `compose must fail when secrets are missing (${mode})`)
+          }
+          console.log('compose.k.yaml validated with synthetic secrets; missing/empty secrets rejected')
+          NODE
+
+  publish:
+    needs: verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    if: github.repository == 'kyndexx/metacubexd-k' && github.ref == 'refs/heads/k/stable'
+    # Only this job has packages:write. actions:read is only for the 404-only
+    # locked artifact fallback; contents:read is for checkout.
+    permissions:
+      actions: read
+      contents: read
+      packages: write
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Guard repository, ref and SHA confirmation
+        env:
+          EXPECTED_VERSION: ${{ inputs.version }}
+          EXPECTED_SHA: ${{ inputs.sha }}
+        run: |
+          set -euo pipefail
+          test "$GITHUB_EVENT_NAME" = "workflow_dispatch"
+          test "$GITHUB_REPOSITORY" = "kyndexx/metacubexd-k"
+          test "$GITHUB_REF" = "refs/heads/k/stable"
+          test "$GITHUB_REF_NAME" = "k/stable"
+          if ! printf '%s' "$EXPECTED_SHA" | grep -Eq '^[0-9a-f]{40}$'; then
+            echo "sha input must be a lowercase 40-char commit SHA" >&2
+            exit 1
+          fi
+          if ! printf '%s' "$EXPECTED_VERSION" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z][0-9A-Za-z.-]*)?-k\.[1-9][0-9]*$'; then
+            echo "version must be v<upstream>-k.<positive N>" >&2
+            exit 1
+          fi
+          head_sha="$(git rev-parse HEAD)"
+          if [ "$head_sha" != "$EXPECTED_SHA" ] || [ "$head_sha" != "$GITHUB_SHA" ]; then
+            echo "checked-out HEAD ($head_sha), github.sha ($GITHUB_SHA) and confirmed sha ($EXPECTED_SHA) must all match" >&2
+            exit 1
+          fi
+          # Isolated Docker config outside the repo checkout/build context.
+          # Exported via GITHUB_ENV to later steps in this job and deleted by the
+          # always() cleanup step. DOCKER_CONFIG (unlike DOCKER_AUTH_CONFIG) is
+          # preserved by k-ghcr-release.mjs cleanEnv().
+          test -n "$RUNNER_TEMP" && test -d "$RUNNER_TEMP"
+          DOCKER_CONFIG="$RUNNER_TEMP/k-publish-docker-config"
+          case "$DOCKER_CONFIG" in
+            "$GITHUB_WORKSPACE"|"$GITHUB_WORKSPACE"/*)
+              echo "DOCKER_CONFIG must not be inside GITHUB_WORKSPACE (build context)" >&2
+              exit 1
+              ;;
+          esac
+          echo "DOCKER_CONFIG=$DOCKER_CONFIG" >> "$GITHUB_ENV"
+
+      - name: Offline static checks
+        run: |
+          set -euo pipefail
+          bash apps/server/scripts/k-static-check.sh
+
+      - name: Verify same-SHA k-server push CI succeeded
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EXPECTED_SHA: ${{ inputs.sha }}
+        run: |
+          set -euo pipefail
+          node <<'NODE'
+          const { execFileSync } = require('node:child_process')
+          const repo = 'kyndexx/metacubexd-k'
+          const sha = process.env.EXPECTED_SHA || ''
+          const ghToken = process.env.GH_TOKEN || ''
+          if (!ghToken || !/^[0-9a-f]{40}$/.test(sha)) {
+            console.error('missing token or invalid expected sha')
+            process.exit(1)
+          }
+          const gh = (args) =>
+            JSON.parse(
+              execFileSync('gh', args, {
+                encoding: 'utf8',
+                env: { ...process.env, GH_TOKEN: ghToken, GH_HOST: 'github.com' },
+                stdio: ['ignore', 'pipe', 'pipe'],
+              }),
+            )
+          const wf = gh(['api', `repos/${repo}/actions/workflows/k-server.yml`])
+          if (!wf || !Number.isSafeInteger(wf.id) || wf.id <= 0) {
+            console.error('cannot resolve k-server.yml workflow id')
+            process.exit(1)
+          }
+          const data = gh([
+            'api',
+            `repos/${repo}/actions/workflows/${wf.id}/runs?event=push&branch=k%2Fstable&head_sha=${sha}&per_page=100`,
+          ])
+          const runs = Array.isArray(data?.workflow_runs) ? data.workflow_runs : []
+          const ok = runs.filter((run) => {
+            const path = String(run?.path || '').split('@')[0]
+            const repoFull = run?.head_repository?.full_name ?? run?.repository?.full_name
+            return (
+              run.workflow_id === wf.id &&
+              path === '.github/workflows/k-server.yml' &&
+              run.event === 'push' &&
+              run.head_branch === 'k/stable' &&
+              run.head_sha === sha &&
+              run.status === 'completed' &&
+              run.conclusion === 'success' &&
+              repoFull === repo
+            )
+          })
+          if (ok.length === 0) {
+            console.error(`no successful k-server push CI run found for ${repo}@${sha} (event=push, branch=k/stable)`)
+            process.exit(1)
+          }
+          for (const run of ok) {
+            console.log(`verified k-server push CI run id=${run.id} sha=${run.head_sha} conclusion=${run.conclusion} url=${run.html_url}`)
+          }
+          NODE
+
+      - name: Stage kernel from pinned public Release
+        id: kernel-release
+        run: |
+          set +e
+          node apps/server/scripts/k-release-source.mjs --fetch --out .cache/concord-k
+          rc=$?
+          set -e
+          if [ "$rc" -eq 0 ]; then
+            echo "published=true" >> "$GITHUB_OUTPUT"
+          elif [ "$rc" -eq 44 ]; then
+            echo "published=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "Release fetch/verification failed with exit $rc; refusing fallback" >&2
+            exit "$rc"
+          fi
+
+      - name: Fallback to locked Actions artifact (Release unpublished HTTP 404 only)
+        if: steps.kernel-release.outputs.published == 'false'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          node apps/server/scripts/k-stage-concord.mjs --lock apps/server/concord-k.lock --out .cache/concord-k
+
+      - name: Offline reverify staged kernel against Release pin
+        run: |
+          set -euo pipefail
+          node apps/server/scripts/k-release-source.mjs --archive .cache/concord-k/concord-k-linux-amd64.tar.gz
+
+      - name: Verify compose.k.yaml with synthetic secrets (no login or run)
+        env:
+          CONTROL_TOKEN: k-ci-synthetic-control-token-not-a-secret
+          CLASH_SECRET: k-ci-synthetic-clash-secret-not-a-secret
+          EXPECTED_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          node <<'NODE'
+          const { execFileSync, spawnSync } = require('node:child_process')
+          const file = 'apps/server/compose.k.yaml'
+          const raw = execFileSync('docker', ['compose', '-f', file, 'config', '--format', 'json'], {
+            encoding: 'utf8',
+            env: process.env,
+          })
+          const doc = JSON.parse(raw)
+          const fail = (msg) => { console.error(`compose check failed: ${msg}`); process.exit(1) }
+          const check = (cond, msg) => { if (!cond) fail(msg) }
+          check(doc.name === 'metacubexd-k', `project name is ${doc.name}`)
+          const svc = doc.services?.['metacubexd-k']
+          check(svc, 'missing service metacubexd-k')
+          check(Object.keys(doc.services).length === 1, 'unexpected extra services')
+          const expectedImage = `ghcr.io/kyndexx/metacubexd-k:${process.env.EXPECTED_VERSION}`
+          check(svc.image === expectedImage, `image ${svc.image} != ${expectedImage}`)
+          check(!String(svc.image).endsWith(':latest') && !String(svc.image).endsWith(':edge'), 'mutable/latest tag in compose')
+          check(svc.platform === 'linux/amd64', `platform is ${svc.platform}`)
+          check(!svc.network_mode, `network_mode must be unset (got ${svc.network_mode})`)
+          check(!svc.privileged, 'privileged must not be enabled')
+          check(!svc.cap_add || svc.cap_add.length === 0, 'cap_add must be empty')
+          check(!svc.devices || svc.devices.length === 0, 'devices must be empty')
+          const gotPorts = (svc.ports || []).map(
+            (p) => `${p.host_ip}:${p.published}:${p.target}/${p.protocol}`,
+          ).sort()
+          const wantPorts = [
+            '127.0.0.1:17890:7890/tcp',
+            '127.0.0.1:17890:7890/udp',
+            '127.0.0.1:18080:8080/tcp',
+            '127.0.0.1:18080:8080/udp',
+            '127.0.0.1:19090:9090/tcp',
+            '127.0.0.1:19090:9090/udp',
+          ].sort()
+          check(JSON.stringify(gotPorts) === JSON.stringify(wantPorts), `ports mismatch: ${JSON.stringify(gotPorts)}`)
+          const env = svc.environment || {}
+          check(env.CONTROL_TOKEN === process.env.CONTROL_TOKEN, 'CONTROL_TOKEN not wired from environment')
+          check(env.CLASH_SECRET === process.env.CLASH_SECRET, 'CLASH_SECRET not wired from environment')
+          check(env.CONTROL_TOKEN !== env.CLASH_SECRET, 'synthetic tokens collided')
+          check(String(env.CONTROL_PORT) === '8080', 'CONTROL_PORT mismatch')
+          check(String(env.CLASH_API_PORT) === '9090', 'CLASH_API_PORT mismatch')
+          check(String(env.MIXED_PORT) === '7890', 'MIXED_PORT mismatch')
+          check(String(env.DATA_DIR) === '/data', 'DATA_DIR mismatch')
+          check(!('MIHOMO_BIN' in env), 'MIHOMO_BIN must not be set')
+          check(!('GITHUB_TOKEN' in env), 'GITHUB_TOKEN must not be set')
+          check(!('HOST' in env) && !('NITRO_HOST' in env), 'HOST/NITRO_HOST must not be set')
+          check(svc.stop_grace_period === 30000000000 || svc.stop_grace_period === '30s', `stop_grace_period must be 30s (got ${svc.stop_grace_period})`)
+          check(
+            Array.isArray(svc.healthcheck?.test) &&
+              svc.healthcheck.test.join(' ').includes('/api/control/health'),
+            'healthcheck must probe /api/control/health',
+          )
+          const dataVol = (svc.volumes || []).find((v) => v.target === '/data')
+          check(dataVol && dataVol.type === 'volume' && dataVol.source === 'metacubexd-k-data', 'independent named volume missing')
+          check(doc.volumes?.['metacubexd-k-data']?.name === 'metacubexd-k-data', 'named volume name must be metacubexd-k-data')
+
+          for (const mode of ['unset', 'empty-control', 'empty-clash']) {
+            const clean = { ...process.env }
+            delete clean.CONTROL_TOKEN
+            delete clean.CLASH_SECRET
+            if (mode === 'empty-control') clean.CONTROL_TOKEN = ''
+            if (mode === 'empty-clash') clean.CLASH_SECRET = ''
+            const res = spawnSync('docker', ['compose', '-f', file, 'config', '--quiet'], {
+              env: clean,
+              encoding: 'utf8',
+            })
+            check(res.status !== 0, `compose must fail when secrets are missing (${mode})`)
+          }
+          console.log('compose.k.yaml validated with synthetic secrets; missing/empty secrets rejected')
+          NODE
+
+      - name: Verify clean build context and kernel staging before login
+        run: |
+          set -euo pipefail
+          test ! -e .docker
+          test -z "$(git status --porcelain)"
+          entries="$(find .cache/concord-k -mindepth 1 -maxdepth 1 -printf '%f\n' | sort)"
+          test "$entries" = "concord-k-linux-amd64.tar.gz"
+          echo "build context clean; only locked concord-k tar.gz staged from .cache"
+
+      - name: Docker login to GHCR with built-in token (isolated DOCKER_CONFIG)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GHCR_USER: ${{ github.actor }}
+        run: |
+          set -euo pipefail
+          umask 077
+          test -n "${DOCKER_CONFIG:-}"
+          test "$DOCKER_CONFIG" = "$RUNNER_TEMP/k-publish-docker-config"
+          case "$DOCKER_CONFIG" in
+            "$GITHUB_WORKSPACE"|"$GITHUB_WORKSPACE"/*)
+              echo "refusing DOCKER_CONFIG inside GITHUB_WORKSPACE" >&2
+              exit 1
+              ;;
+          esac
+          rm -rf -- "$DOCKER_CONFIG"
+          mkdir -p -m 700 "$DOCKER_CONFIG"
+          printf '%s\n' "$GH_TOKEN" | docker login ghcr.io --username "$GHCR_USER" --password-stdin
+          test -f "$DOCKER_CONFIG/config.json"
+          chmod 600 "$DOCKER_CONFIG/config.json"
+
+      - name: Read-only pre-build GHCR pinned tag absence self-check (real imagetools)
+        env:
+          CHECK_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          node apps/server/scripts/k-ghcr-release.mjs --check-absent --version "$CHECK_VERSION"
+
+      - name: Build, isolated-accept and push pinned version + edge (no stable/latest)
+        env:
+          RELEASE_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          node apps/server/scripts/k-ghcr-release.mjs \
+            --release --version "$RELEASE_VERSION" \
+            --approve-build --approve-push
+
+      - name: Remove temporary GHCR login and credentials
+        if: always()
+        run: |
+          set -euo pipefail
+          DOCKER_CONFIG="${DOCKER_CONFIG:-$RUNNER_TEMP/k-publish-docker-config}"
+          case "$DOCKER_CONFIG" in
+            "$RUNNER_TEMP"/k-publish-docker-config) ;;
+            *)
+              echo "refusing to remove unexpected DOCKER_CONFIG path: $DOCKER_CONFIG" >&2
+              exit 1
+              ;;
+          esac
+          if [ -d "$DOCKER_CONFIG" ]; then
+            docker logout ghcr.io || true
+          fi
+          rm -rf -- "$DOCKER_CONFIG"
+          test ! -e "$DOCKER_CONFIG"
+          if git config --local --get-regexp '^http\..*extraheader$' >/dev/null 2>&1; then
+            echo "checkout left http extraheader credentials behind" >&2
+            exit 1
+          fi

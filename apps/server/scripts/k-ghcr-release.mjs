@@ -38,7 +38,17 @@ const CONTAINER_TEST = 'apps/server/scripts/k-container-test.sh'
 const VERSION_RE =
   /^v\d+\.\d+\.\d+(?:-[0-9A-Za-z][0-9A-Za-z.-]*)?-k\.([1-9]\d*)$/
 const DIGEST_RE = /^sha256:[0-9a-f]{64}$/
-const NOT_FOUND_RE = /manifest unknown|not found|404|name_unknown/i
+const SOURCE_REPO_URL = 'https://github.com/kyndexx/metacubexd-k'
+// Strict negative signals for `imagetools inspect`: auth/denied, HTTP error
+// status codes (delimiter-guarded so tag names like v1.404.0 never match),
+// network/timeout and non-registry "not found" causes must never be read as
+// "tag absent". Classification runs on FULL stdout+stderr, never a truncated tail.
+const AUTH_OR_DENIED_RE =
+  /unauthorized|authentication required|access denied|permission denied|\bdenied\b|\bforbidden\b|toomanyrequests|too many requests|rate limit/i
+const HTTP_ERROR_STATUS_RE =
+  /(?:http(?:\/[\d.]+)?\s+|status(?:\s+code)?\s*[=:]?\s+|:\s+)(40[13]|429|5\d\d)(?![\d.])/i
+const NETWORK_OR_AMBIGUOUS_RE =
+  /timeout|timed out|i\/o timeout|connection refused|connection reset|connection aborted|broken pipe|unexpected eof|\beof\b|no such host|name resolution|network is unreachable|tls handshake|\bx509\b|certificate|dial tcp|proxyconnect|tunnel connection failed|goaway|stream error|bad gateway|service unavailable|gateway timeout|internal server error|no match for platform|no matching manifest|command not found|executable[^\n]*not found/i
 const STRIPPED_ENV = [
   'GH_TOKEN',
   'GITHUB_TOKEN',
@@ -58,6 +68,8 @@ function usage() {
     '      [--dry-run | --approve-build [--approve-push]]',
     '  node apps/server/scripts/k-ghcr-release.mjs --promote-stable --digest sha256:<64hex> \\',
     '      [--dry-run | --approve-push]',
+    '  node apps/server/scripts/k-ghcr-release.mjs --check-absent --version v1.280.2-k.1 \\',
+    '      (read-only real imagetools inspect using strict absence rule; no login/build/tag/push)',
     '',
     'Target is fixed to ghcr.io/kyndexx/metacubexd-k. There is no login step:',
     'authenticate Docker explicitly outside this tool. K.<N> is per-repo',
@@ -70,6 +82,7 @@ function parseArgs(argv) {
   const args = {
     release: false,
     promoteStable: false,
+    checkAbsent: false,
     dryRun: false,
     approveBuild: false,
     approvePush: false,
@@ -82,6 +95,10 @@ function parseArgs(argv) {
     }
     if (arg === '--release') {
       args.release = true
+      continue
+    }
+    if (arg === '--check-absent') {
+      args.checkAbsent = true
       continue
     }
     if (arg === '--promote-stable') {
@@ -109,8 +126,17 @@ function parseArgs(argv) {
     }
     fail(`unknown argument: ${arg}\n${usage()}`)
   }
-  if (args.release === args.promoteStable) {
-    fail('choose exactly one of --release or --promote-stable')
+  const modeCount =
+    Number(args.release) + Number(args.promoteStable) + Number(args.checkAbsent)
+  if (modeCount !== 1) {
+    fail('choose exactly one of --release, --promote-stable or --check-absent')
+  }
+  if (args.checkAbsent) {
+    if (!args.version || args.digest || args.dryRun || args.approveBuild || args.approvePush) {
+      fail('--check-absent takes only --version vX.Y.Z-k.N (it is already strictly read-only)')
+    }
+    parseVersion(args.version)
+    return args
   }
   if (args.dryRun && (args.approveBuild || args.approvePush)) {
     fail('--dry-run cannot be combined with approval flags')
@@ -305,20 +331,100 @@ function inspectImageId(ref) {
   return id
 }
 
+function escapeRegExp(value) {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+}
+
+function isStrictAbsenceJson(value) {
+  return (
+    value !== null &&
+    typeof value === 'object' &&
+    !Array.isArray(value) &&
+    Array.isArray(value.errors) &&
+    value.errors.length > 0 &&
+    value.errors.every(
+      (entry) =>
+        entry !== null &&
+        typeof entry === 'object' &&
+        (entry.code === 'MANIFEST_UNKNOWN' || entry.code === 'NAME_UNKNOWN'),
+    )
+  )
+}
+
+function tryParseJson(text) {
+  try {
+    return JSON.parse(text)
+  } catch {
+    return null
+  }
+}
+
+function isManifestAbsentOutput(rawOutput, ref) {
+  const output = String(rawOutput ?? '')
+  if (!output.trim()) return false
+  // Deny auth/denied, HTTP error status codes, network/timeout/ambiguous failures
+  // FIRST on the FULL untruncated text, so MANIFEST_UNKNOWN elsewhere cannot mask them.
+  if (
+    AUTH_OR_DENIED_RE.test(output) ||
+    HTTP_ERROR_STATUS_RE.test(output) ||
+    NETWORK_OR_AMBIGUOUS_RE.test(output)
+  ) {
+    return false
+  }
+  if (isStrictAbsenceJson(tryParseJson(output.trim()))) return true
+
+  const refEsc = escapeRegExp(ref)
+  // 1) Plain line: <ref>: not found | manifest unknown
+  // 2) BuildKit wrapped line with DOUBLE exact ref match:
+  //    failed to resolve reference "<ref>": <ref>: not found | manifest unknown
+  //    (foreign ref or single-ref mismatch never matches).
+  const plainRe = new RegExp(
+    `^${refEsc}:\\s+(?:not found|manifest unknown)$`,
+  )
+  const wrappedRe = new RegExp(
+    `^failed to resolve reference "${refEsc}":\\s+${refEsc}:\\s+(?:not found|manifest unknown)$`,
+  )
+  for (const rawLine of output.split(/\r?\n/)) {
+    const line = rawLine.trim().replace(/^error:\s+/i, '')
+    if (plainRe.test(line) || wrappedRe.test(line)) return true
+    if (line.startsWith('{') && isStrictAbsenceJson(tryParseJson(line))) return true
+  }
+  return false
+}
+
 function assertPinnedTagAbsent(version) {
   const ref = `${REPO}:${version}`
   const result = spawnTool('docker', ['buildx', 'imagetools', 'inspect', ref])
-  if (result.error) {
-    fail(`cannot inspect ${ref}: ${result.error.message}`)
+  if (result.error || result.signal || typeof result.status !== 'number') {
+    fail(
+      `cannot inspect ${ref} (refusing to assume tag absent): ${result.error ? result.error.message : `no clean exit status (signal ${result.signal ?? 'none'}, status ${result.status ?? 'null'})`}`,
+    )
   }
-  const output = describe(result)
   if (result.status === 0) {
     fail(`refusing to overwrite existing pinned version tag ${ref}`)
   }
-  if (!NOT_FOUND_RE.test(output)) {
-    fail(`cannot confirm pinned tag ${ref} is absent (registry error): ${output}`)
+  // Match the FULL untruncated output; only surface a bounded tail in errors.
+  const fullOutput = `${result.stdout ?? ''}\n${result.stderr ?? ''}`
+  if (!isManifestAbsentOutput(fullOutput, ref)) {
+    fail(
+      `cannot confirm pinned tag ${ref} is absent (auth/network/ambiguous or unrecognized registry error; refusing to push): ${describe(result) || `exit ${result.status}`}`,
+    )
   }
   console.log(`[k-ghcr] confirmed pinned version tag ${ref} is absent`)
+}
+
+function readSourceRevision() {
+  const result = spawnTool('git', ['-C', ROOT, 'rev-parse', 'HEAD'])
+  if (result.error || result.status !== 0) {
+    fail(
+      `cannot read git HEAD for OCI source revision label${result.error ? `: ${result.error.message}` : describe(result) ? `: ${describe(result)}` : ''}`,
+    )
+  }
+  const sha = (result.stdout ?? '').trim()
+  if (!/^[0-9a-f]{40}$/.test(sha)) {
+    fail(`unexpected git HEAD for OCI source revision label: ${JSON.stringify(sha)}`)
+  }
+  return sha
 }
 
 function parseInspectDigest(result, ref) {
@@ -341,7 +447,7 @@ function inspectRegistryDigest(ref) {
   return parseInspectDigest(result, ref)
 }
 
-function releasePlan(version, revision, history) {
+function releasePlan(version, revision, history, sourceRevision) {
   const localTag = `metacubexd-k-server:k-release-${version}`
   console.log('[k-ghcr] dry-run plan (no docker calls, no login, no writes)')
   console.log(`  target repo: ${REPO} (fixed)`)
@@ -349,19 +455,23 @@ function releasePlan(version, revision, history) {
   console.log(
     `  history:     existing max K.${history.maxRevision}${history.maxTag ? ` (${history.maxTag})` : ' (no fixed-version tags)'}`,
   )
+  console.log(
+    `  oci labels:  org.opencontainers.image.source=${SOURCE_REPO_URL}, org.opencontainers.image.revision=${sourceRevision}`,
+  )
   console.log('  steps:')
   console.log('    1. verify .cache/concord-k/concord-k-linux-amd64.tar.gz against concord-k.lock')
   console.log(
-    `    2. docker buildx build --platform linux/amd64 --load -f ${DOCKERFILE} -t ${localTag} --iidfile <tmp> .`,
+    `    2. docker buildx build --platform linux/amd64 --load -f ${DOCKERFILE} -t ${localTag} --label <source> --label <revision> --iidfile <tmp> .`,
   )
   console.log(`    3. bash ${CONTAINER_TEST} ${localTag}`)
   console.log('    4. re-inspect local image ID: must equal the built image ID')
   console.log(
     `    5. before push: git ls-remote --tags --refs ${REPO_GIT_URL} must show max K < ${revision}`,
   )
-  console.log(`    6. docker buildx imagetools inspect ${REPO}:${version} must be not found`)
+  console.log(`    6. docker buildx imagetools inspect ${REPO}:${version} must be strictly not found (404-like auth/network/ambiguous errors abort)`)
   console.log(`    7. docker tag ${localTag} ${REPO}:${version}`)
   console.log(`    8. docker tag ${localTag} ${REPO}:edge`)
+  console.log(`    8b. re-inspect ${REPO}:${version} immediately before push: must still be strictly not found`)
   console.log(`    9. docker push ${REPO}:${version}`)
   console.log(`    10. docker push ${REPO}:edge`)
   console.log(
@@ -375,7 +485,7 @@ function releasePlan(version, revision, history) {
   )
 }
 
-function executeRelease(args, version, revision, history) {
+function executeRelease(args, version, revision, history, sourceRevision) {
   const localTag = `metacubexd-k-server:k-release-${version}`
   const tempDir = mkdtempSync(join(tmpdir(), 'k-ghcr-'))
   const iidPath = join(tempDir, 'image.iid')
@@ -397,6 +507,10 @@ function executeRelease(args, version, revision, history) {
       DOCKERFILE,
       '-t',
       localTag,
+      '--label',
+      `org.opencontainers.image.source=${SOURCE_REPO_URL}`,
+      '--label',
+      `org.opencontainers.image.revision=${sourceRevision}`,
       '--iidfile',
       iidPath,
       '.',
@@ -444,6 +558,9 @@ function executeRelease(args, version, revision, history) {
     ) {
       fail('remote-tagged local image ID does not match the accepted image')
     }
+    // Fresh absence re-check immediately before any registry push: abort if
+    // someone pushed the pinned tag meanwhile or registry auth/errors changed.
+    assertPinnedTagAbsent(version)
     const pushedVersion = runChecked(
       'docker push pinned',
       'docker',
@@ -531,14 +648,22 @@ function executeStable(digest) {
 
 function main() {
   const args = parseArgs(process.argv.slice(2))
+  if (args.checkAbsent) {
+    assertPinnedTagAbsent(args.version)
+    console.log(
+      `[k-ghcr] read-only check-absent passed for ${REPO}:${args.version} (strict absence confirmed; no build/tag/push)`,
+    )
+    return
+  }
   if (args.release) {
     const revision = parseVersion(args.version)
     const history = assertMonotonicRevision(args.version, revision)
+    const sourceRevision = readSourceRevision()
     if (args.dryRun || (!args.approveBuild && !args.approvePush)) {
-      releasePlan(args.version, revision, history)
+      releasePlan(args.version, revision, history, sourceRevision)
       return
     }
-    executeRelease(args, args.version, revision, history)
+    executeRelease(args, args.version, revision, history, sourceRevision)
     return
   }
   if (args.dryRun || !args.approvePush) {

@@ -1,0 +1,59 @@
+# Concord K all-in-one server (independent self-host / shadow deployment).
+# Isolated from any existing mihomo/metacubexd deployment:
+#   - project name: metacubexd-k (does not reuse an old Compose project)
+#   - container name: metacubexd-k (upstream default is metacubexd)
+#   - named volume: metacubexd-k-data -> /data (never mounts an old data volume)
+#   - bridge network, NO network_mode: host, NO NET_ADMIN / /dev/net/tun
+#   - host ports bound to 127.0.0.1 only on 18080/19090/17890 (old host ports
+#     8080/9090/7890 stay untouched)
+# Secrets are required and never baked into the image or this file: supply
+# CONTROL_TOKEN and CLASH_SECRET (two DIFFERENT random values) via the shell
+# environment or a 0600 .env next to this file. Unset or empty values fail
+# `docker compose -f compose.k.yaml config` via `:?`.
+name: metacubexd-k
+
+services:
+  metacubexd-k:
+    platform: linux/amd64
+    image: ghcr.io/kyndexx/metacubexd-k:v1.280.2-k.1
+    container_name: metacubexd-k
+    restart: unless-stopped
+    # Give tini/Node and Concord SIGTERM time to flush selected.bin / caches and
+    # close connections before Docker escalates to SIGKILL (default is 10s).
+    stop_grace_period: 30s
+    security_opt:
+      - 'no-new-privileges:true'
+    environment:
+      CONTROL_TOKEN: ${CONTROL_TOKEN:?Set a strong random CONTROL_TOKEN (not default or empty)}
+      CLASH_SECRET: ${CLASH_SECRET:?Set a strong random CLASH_SECRET different from CONTROL_TOKEN}
+      CONTROL_PORT: '8080'
+      CLASH_API_PORT: '9090'
+      MIXED_PORT: '7890'
+      DATA_DIR: '/data'
+      TZ: 'Asia/Shanghai'
+      # Browser-side Clash API URL prefilled on the connect form. With the
+      # default loopback mapping or matching SSH tunnels it is 127.0.0.1:19090.
+      DEFAULT_BACKEND_URL: ${DEFAULT_BACKEND_URL:-http://127.0.0.1:19090}
+      # Intentionally not set: GITHUB_TOKEN (sent to the browser via /config.js),
+      # MIHOMO_BIN (ignored by the K server), CONCORD_BIN (keep image default).
+    ports:
+      - '127.0.0.1:18080:8080/tcp' # dashboard UI + /api/control agent API
+      - '127.0.0.1:18080:8080/udp'
+      - '127.0.0.1:19090:9090/tcp' # Concord Clash API + WebSocket (UI endpoint)
+      - '127.0.0.1:19090:9090/udp'
+      - '127.0.0.1:17890:7890/tcp' # mixed proxy (HTTP/SOCKS)
+      - '127.0.0.1:17890:7890/udp' # mixed proxy UDP
+    volumes:
+      - 'metacubexd-k-data:/data'
+    # Note: /api/control/health only asserts the panel + agent HTTP server is up,
+    # not that Concord K is running or a profile is active (see README.md).
+    healthcheck:
+      test: ['CMD', 'wget', '-qO-', 'http://127.0.0.1:8080/api/control/health']
+      interval: 30s
+      timeout: 5s
+      start_period: 10s
+      retries: 3
+
+volumes:
+  metacubexd-k-data:
+    name: metacubexd-k-data

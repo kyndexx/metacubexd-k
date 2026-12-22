@@ -34,8 +34,8 @@ const RELEASE = Object.freeze({
   repository: 'kyndexx/concord-k',
   tag: 'v0.1.0-k.1',
   asset: 'concord-k-linux-amd64.tar.gz',
-  commit: 'ba6ca7b367bd0111dd4ca96b49109639002e6467',
-  sha256: 'cf96352860999c580aae18fa957d29562ca8946b7f1232b817e6be689ba113c9',
+  commit: 'b704f9ba917578bf429601801a28fc9954a07858',
+  sha256: '73a3d76b7015ca2aef0e9284d7479ce84ed3b391bb5769df3f87cfd66c16a3d2',
   target: 'x86_64-unknown-linux-gnu',
   version: '0.1.0',
 })

@@ -398,6 +398,22 @@ function main() {
       ], env),
       'ghcr stable with version',
     )
+    expectFail(
+      runScript('k-ghcr-release.mjs', ['--promote-stable', '--version', 'v1.280.2-k.1'], env),
+      'ghcr stable with version in absence list',
+    )
+    for (const badArgs of [
+      ['--check-absent'],
+      ['--check-absent', '--version', 'latest'],
+      ['--check-absent', '--version', 'v1.280.2-k.1', '--release'],
+      ['--check-absent', '--version', 'v1.280.2-k.1', '--promote-stable', '--digest', VALID_DIGEST],
+      ['--check-absent', '--version', 'v1.280.2-k.1', '--approve-push'],
+      ['--check-absent', '--version', 'v1.280.2-k.1', '--approve-build'],
+      ['--check-absent', '--version', 'v1.280.2-k.1', '--dry-run'],
+    ]) {
+      expectFail(runScript('k-ghcr-release.mjs', badArgs, env), `bad check-absent args ${badArgs.join(' ')}`)
+      noDockerCalls(readState(statePath), `bad check-absent ${badArgs.join(' ')}`)
+    }
     pass('GHCR dry-run is default and rejects latest/overrides/missing approvals')
 
     // Per-repo monotonic K.N against existing fixed-version tags.
@@ -742,6 +758,212 @@ function main() {
       `ghcr stable missing digest called create: ${JSON.stringify(calls)}`,
     )
     pass('stable promotion refuses a digest not present in the registry')
+
+    // Strict GHCR manifest absence: real not-found formats must still pass even
+    // when the version string itself contains digits like 404, and build args
+    // must carry the OCI source + git revision labels.
+    const ociRevision = '0123456789abcdef'.repeat(3).slice(0, 40)
+    for (const format of ['not-found', 'manifest-unknown', 'buildkit-wrapper', 'buildkit-wrapper-manifest', 'code']) {
+      statePath = join(workDir, `state-absent-${format}.json`)
+      writeState(statePath)
+      env = makeEnv(binDir, statePath, '', {
+        K_RELEASE_TEST_ABSENT_FORMAT: format,
+        K_RELEASE_TEST_REVISION: ociRevision,
+      })
+      result = runScript(
+        'k-ghcr-release.mjs',
+        [
+          '--release',
+          '--version',
+          'v1.404.0-k.1',
+          '--approve-build',
+          '--approve-push',
+        ],
+        env,
+      )
+      expectOk(result, `absent format ${format} on v1.404.0-k.1`)
+      const buildCall =
+        readState(statePath).calls.find((call) =>
+          call.startsWith('docker buildx build '),
+        ) ?? ''
+      check(
+        buildCall.includes(
+          '--label org.opencontainers.image.source=https://github.com/kyndexx/metacubexd-k',
+        ) &&
+          buildCall.includes(
+            `--label org.opencontainers.image.revision=${ociRevision}`,
+          ),
+        `OCI labels missing from build command: ${buildCall}`,
+      )
+    }
+    pass('strict absence accepts plain/manifest-unknown/double-ref BuildKit wrapper/strict JSON on v1.404.0-k.1 with OCI labels')
+
+    // Auth/denied, HTTP 4xx/5xx, timeout/network and ambiguous "not found" must
+    // never be read as tag absence, even when a valid not-found line appears
+    // after >2 KiB of output (guards against matching on describe()'s tail).
+    const refusalCases = [
+      ['401-with-404-version', 'v1.404.0-k.1', `ERROR: ${REPO}:v1.404.0-k.1: 401 Unauthorized`],
+      ['401-http-status', 'v1.401.0-k.1', `ERROR: ${REPO}:v1.401.0-k.1: HTTP/1.1 401 Unauthorized`],
+      ['401-numeric', 'v1.401.0-k.1', `error: ${REPO}:v1.401.0-k.1: 401`],
+      ['denied-403', 'v1.280.2-k.2', 'denied: requested access to the resource is denied'],
+      ['403-numeric', 'v1.280.2-k.2', `ERROR: ${REPO}:v1.280.2-k.2: 403`],
+      ['500-internal', 'v1.280.2-k.2', `ERROR: ${REPO}:v1.280.2-k.2: 500 Internal Server Error`],
+      ['503-status-code', 'v1.280.2-k.2', 'Get "https://ghcr.io/v2/": status code 503'],
+      ['network-timeout', 'v1.280.2-k.2', 'dial tcp: i/o timeout'],
+      ['dns-no-such-host', 'v1.280.2-k.2', 'dial tcp: lookup ghcr.io: no such host'],
+      ['binary-not-found', 'v1.280.2-k.2', 'docker: executable file not found in $PATH'],
+      ['wrong-ref-not-found', 'v1.280.2-k.2', `ERROR: ${REPO}:latest: not found`],
+      ['platform-not-found', 'v1.280.2-k.2', 'ERROR: no match for platform in manifest: not found'],
+      ['429-rate-limit', 'v1.280.2-k.2', 'ERROR: failed to do request: 429 Too Many Requests'],
+      ['http2-goaway-plus-not-found', 'v1.280.2-k.2', `http2: client connection force closed via GOAWAY\nERROR: ${REPO}:v1.280.2-k.2: not found`],
+      ['bad-gateway-text', 'v1.280.2-k.2', 'Bad Gateway'],
+      ['wrapper-401', 'v1.404.0-k.1', `ERROR: failed to resolve reference "${REPO}:v1.404.0-k.1": ${REPO}:v1.404.0-k.1: 401 Unauthorized`],
+      ['wrapper-second-ref-mismatch', 'v1.280.2-k.2', `ERROR: failed to resolve reference "${REPO}:v1.280.2-k.2": ghcr.io/other/repo:v1.280.2-k.2: not found`],
+      ['wrapper-foreign-ref', 'v1.280.2-k.2', 'ERROR: failed to resolve reference "ghcr.io/other/repo:v1.280.2-k.2": ghcr.io/other/repo:v1.280.2-k.2: not found'],
+      ['manifest-unknown-bare-substring', 'v1.280.2-k.2', 'noise MANIFEST_UNKNOWN in random text'],
+      ['manifest-unknown-prefix-suffix', 'v1.280.2-k.2', 'wrapper failure: MANIFEST_UNKNOWN trailing details'],
+      ['json-mixed-absence-and-blob-code', 'v1.280.2-k.2', '{"errors":[{"code":"MANIFEST_UNKNOWN"},{"code":"BLOB_UNKNOWN"}]}'],
+      ['json-unauthorized-object', 'v1.280.2-k.2', '{"errors":[{"code":"UNAUTHORIZED","message":"bad credentials"}]}'],
+      [
+        'late-not-found-after-401',
+        'v1.280.2-k.2',
+        `HTTP/1.1 401 Unauthorized\n${'x'.repeat(50_000)}\nERROR: ${REPO}:v1.280.2-k.2: not found\n`,
+      ],
+      [
+        'late-code-after-timeout',
+        'v1.280.2-k.2',
+        `Get "https://ghcr.io/v2/": dial tcp: i/o timeout\n${'y'.repeat(50_000)}\n{"errors":[{"code":"MANIFEST_UNKNOWN"}]}\n`,
+      ],
+    ]
+    for (const [label, version, stderrText] of refusalCases) {
+      statePath = join(workDir, `state-absent-deny-${label}.json`)
+      writeState(statePath)
+      env = makeEnv(binDir, statePath, '', {
+        K_RELEASE_TEST_INSPECT_FAIL_MESSAGE: stderrText,
+      })
+      result = runScript(
+        'k-ghcr-release.mjs',
+        [
+          '--release',
+          '--version',
+          version,
+          '--approve-build',
+          '--approve-push',
+        ],
+        env,
+      )
+      expectFail(
+        result,
+        `strict absence must reject ${label}`,
+        'cannot confirm pinned tag',
+      )
+      const st = readState(statePath)
+      noPushCalls(st, `strict absence reject (${label})`)
+      check(
+        !st.calls.some((call) => call.startsWith('docker tag ')),
+        `${label}: local docker tag ran despite first absence check failing`,
+      )
+    }
+    pass('strict absence rejects 401/403/denied/5xx/timeout/ambiguous not-found on untruncated output before tag/push')
+
+    // Pre-push re-check must catch a tag created between the initial absence
+    // check and push, aborting with zero registry writes.
+    statePath = join(workDir, 'state-prepush-recheck.json')
+    writeState(statePath)
+    env = makeEnv(binDir, statePath, '', {
+      K_RELEASE_TEST_TAG_APPEARS_AT_INSPECT: '2',
+    })
+    result = runScript(
+      'k-ghcr-release.mjs',
+      [
+        '--release',
+        '--version',
+        'v1.280.2-k.2',
+        '--approve-build',
+        '--approve-push',
+      ],
+      env,
+    )
+    expectFail(
+      result,
+      'pre-push absence re-check must catch concurrent tag push',
+      'refusing to overwrite existing pinned version tag',
+    )
+    calls = readState(statePath).calls
+    const pinnedInspects = calls.filter(
+      (call) =>
+        call === `docker buildx imagetools inspect ${REPO}:v1.280.2-k.2`,
+    )
+    check(
+      pinnedInspects.length === 2,
+      `expected 2 pinned absence inspections (initial + pre-push), got ${pinnedInspects.length}: ${JSON.stringify(calls)}`,
+    )
+    check(
+      !calls.some((call) => call.startsWith('docker push ')) &&
+        !calls.some((call) => call.includes('imagetools create')),
+      `registry write happened after pre-push tag appearance: ${JSON.stringify(calls)}`,
+    )
+    pass('pinned tag is re-checked immediately before push and concurrent appearance aborts with zero pushes')
+
+    // OCI revision label must be a real 40-hex git HEAD, failing before build.
+    statePath = join(workDir, 'state-bad-revision.json')
+    writeState(statePath)
+    env = makeEnv(binDir, statePath, '', {
+      K_RELEASE_TEST_REVISION: 'not-a-sha',
+    })
+    result = runScript(
+      'k-ghcr-release.mjs',
+      ['--release', '--version', 'v1.280.2-k.2', '--approve-build'],
+      env,
+    )
+    expectFail(result, 'invalid git HEAD rejected', 'unexpected git HEAD')
+    noDockerCalls(readState(statePath), 'invalid git HEAD')
+    pass('OCI revision label requires a validated 40-hex git HEAD before any docker call')
+
+    // Read-only real-registry pre-flight --check-absent mode used by k-publish.yml
+    // after docker login and before build: exactly one imagetools inspect call,
+    // never tag/build/push/login/git.
+    const caRef = `${REPO}:v1.280.2-k.1`
+    for (const fmt of ['not-found', 'buildkit-wrapper', 'buildkit-wrapper-manifest', 'code']) {
+      statePath = join(workDir, `state-ca-ok-${fmt}.json`)
+      writeState(statePath)
+      env = makeEnv(binDir, statePath, '', { K_RELEASE_TEST_ABSENT_FORMAT: fmt })
+      result = runScript(
+        'k-ghcr-release.mjs',
+        ['--check-absent', '--version', 'v1.280.2-k.1'],
+        env,
+      )
+      expectOk(result, `--check-absent positive ${fmt}`)
+      const st = readState(statePath)
+      check(
+        JSON.stringify(st.calls) === JSON.stringify([`docker buildx imagetools inspect ${caRef}`]) &&
+          output(result).includes('read-only check-absent passed'),
+        `--check-absent must make exactly one read-only inspect call: ${JSON.stringify(st.calls)}`,
+      )
+    }
+    statePath = join(workDir, 'state-ca-present.json')
+    writeState(statePath, { registry: { [caRef]: VALID_DIGEST } })
+    env = makeEnv(binDir, statePath, '')
+    result = runScript('k-ghcr-release.mjs', ['--check-absent', '--version', 'v1.280.2-k.1'], env)
+    expectFail(result, '--check-absent rejects existing tag', 'refusing to overwrite')
+    check(
+      JSON.stringify(readState(statePath).calls) ===
+        JSON.stringify([`docker buildx imagetools inspect ${caRef}`]),
+      '--check-absent existing-tag path must only inspect',
+    )
+    statePath = join(workDir, 'state-ca-401.json')
+    writeState(statePath)
+    env = makeEnv(binDir, statePath, '', {
+      K_RELEASE_TEST_INSPECT_FAIL_MESSAGE: `failed to resolve reference "${caRef}": 401 Unauthorized`,
+    })
+    result = runScript('k-ghcr-release.mjs', ['--check-absent', '--version', 'v1.280.2-k.1'], env)
+    expectFail(result, '--check-absent rejects 401', 'cannot confirm pinned tag')
+    check(
+      JSON.stringify(readState(statePath).calls) ===
+        JSON.stringify([`docker buildx imagetools inspect ${caRef}`]),
+      '--check-absent 401 path must only inspect and fail',
+    )
+    pass('--check-absent performs exactly one real read-only inspect (wrapper/manifest/JSON pass; present/401 abort)')
 
     console.log(`[k-release-check] all ${checks} checks passed`)
   } finally {

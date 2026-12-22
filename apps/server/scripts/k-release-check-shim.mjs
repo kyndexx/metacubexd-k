@@ -70,6 +70,9 @@ if (role === 'git') {
         .join(''),
     )
   }
+  if (args.includes('rev-parse') && args.includes('HEAD')) {
+    done(0, `${process.env.K_RELEASE_TEST_REVISION || 'a'.repeat(40)}\n`)
+  }
   const tags = (process.env.K_RELEASE_TEST_TAGS || '')
     .split(/\r?\n/)
     .map((line) => line.trim())
@@ -136,6 +139,15 @@ if (cmd === 'push') {
 }
 if (cmd === 'buildx' && sub === 'imagetools' && args[2] === 'inspect') {
   const ref = args[3] || ''
+  state.inspectCounts ??= {}
+  state.inspectCounts[ref] = (state.inspectCounts[ref] || 0) + 1
+  if (process.env.K_RELEASE_TEST_INSPECT_FAIL_MESSAGE) {
+    done(
+      Number(process.env.K_RELEASE_TEST_INSPECT_FAIL_CODE || 1),
+      process.env.K_RELEASE_TEST_INSPECT_FAIL_STDOUT || '',
+      process.env.K_RELEASE_TEST_INSPECT_FAIL_MESSAGE,
+    )
+  }
   if (ref.includes('@')) {
     const digest = ref.split('@')[1]
     if (!state.digests.includes(digest)) {
@@ -143,8 +155,29 @@ if (cmd === 'buildx' && sub === 'imagetools' && args[2] === 'inspect') {
     }
     done(0, `Name: ${ref}\nDigest: ${digest}\n`)
   }
+  const appearAt = Number(process.env.K_RELEASE_TEST_TAG_APPEARS_AT_INSPECT || 0)
+  if (appearAt > 0 && state.inspectCounts[ref] === appearAt && !state.registry[ref]) {
+    state.registry[ref] = `sha256:${'e'.repeat(64)}`
+  }
   const digest = state.registry[ref]
-  if (!digest) done(1, '', `ERROR: ${ref}: manifest unknown\n`)
+  if (!digest) {
+    const format = process.env.K_RELEASE_TEST_ABSENT_FORMAT || 'not-found'
+    if (format === 'manifest-unknown') {
+      done(1, '', `ERROR: ${ref}: manifest unknown\n`)
+    } else if (format === 'buildkit-wrapper') {
+      done(1, '', `ERROR: failed to resolve reference "${ref}": ${ref}: not found\n`)
+    } else if (format === 'buildkit-wrapper-manifest') {
+      done(1, '', `ERROR: failed to resolve reference "${ref}": ${ref}: manifest unknown\n`)
+    } else if (format === 'code') {
+      done(
+        1,
+        '',
+        `{"errors":[{"code":"MANIFEST_UNKNOWN","message":"manifest unknown"}]}\n`,
+      )
+    } else {
+      done(1, '', `ERROR: ${ref}: not found\n`)
+    }
+  }
   done(0, `Name: ${ref}\nDigest: ${digest}\n`)
 }
 if (cmd === 'buildx' && sub === 'imagetools' && args[2] === 'create') {

@@ -100,6 +100,7 @@ ENV NODE_ENV=production \
     CONTROL_PORT=8080 \
     CLASH_API_PORT=9090 \
     MIXED_PORT=7890
+LABEL org.opencontainers.image.source="https://github.com/kyndexx/metacubexd-k"
 VOLUME ["/data"]
 EXPOSE 8080 9090 7890
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
